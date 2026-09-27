@@ -5,7 +5,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://techsmm-api-production.up.railway.app/api/:path*"
+      "destination": "https://techsmm-api-production-b530.up.railway.app/api/:path*"
     },
     {
       "source": "/((?!site/).*)",

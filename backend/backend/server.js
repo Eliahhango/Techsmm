@@ -5,6 +5,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const fetch = require('node-fetch');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const cookieParser = require('cookie-parser');
 
@@ -12,7 +13,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 4000;
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 if (!process.env.JWT_SECRET) console.warn('JWT_SECRET is not configured; tokens will reset when the server restarts.');
-const TECHSMM_API = 'https://techsmm.com/api/v2';
+const TECHSMM_API = 'https://my.techsmm.com/api/v2';
 const TECHSMM_KEY = process.env.TECHSMM_API_KEY || '';
 if (!TECHSMM_KEY) console.warn('TECHSMM_API_KEY is not configured; provider requests will fail safely.');
 const MARKUP_MULTIPLIER = 3; // 3x price markup for profit
@@ -246,7 +247,11 @@ async function techsmmAPI(action, params = {}) {
     clearTimeout(timeout);
   }
   if (!resp.ok) throw new Error(`Provider returned HTTP ${resp.status}`);
-  return resp.json();
+  const data = await resp.json();
+  if (data && typeof data === 'object' && !Array.isArray(data) && data.error) {
+    throw new Error(`Provider error: ${data.error}`);
+  }
+  return data;
 }
 
 // ─── Services ──────────────────────────────────────────────
@@ -274,8 +279,8 @@ function convertServices(services) {
   return services.map(s => ({
     ...s,
     rate_tzs: Math.ceil(parseFloat(s.rate) * rate * MARKUP_MULTIPLIER),
-    min_tzs: Math.ceil(parseFloat(s.min || 0) * rate * MARKUP_MULTIPLIER),
-    max_tzs: Math.ceil(parseFloat(s.max || 0) * rate * MARKUP_MULTIPLIER),
+    min_tzs: Math.ceil((parseFloat(s.min || 0) / 1000) * rate * MARKUP_MULTIPLIER),
+    max_tzs: Math.ceil((parseFloat(s.max || 0) / 1000) * rate * MARKUP_MULTIPLIER),
     rate_usd: s.rate,
     currency: 'TZS',
   }));
@@ -794,7 +799,7 @@ app.post('/api/order', authMiddleware, async (req, res) => {
       db.prepare('UPDATE users SET balance_tzs = balance_tzs + ? WHERE id = ?').run(debitedAmount, req.user.id);
     }
     console.error('Order creation failed:', e.message);
-    res.status(502).json({ error: 'Unable to place order. The provider did not confirm the request.' });
+    res.status(502).json({ error: 'Unable to place order. The provider did not confirm the request.', details: e.message });
   }
 });
 
@@ -845,25 +850,37 @@ app.post('/api/orders/refresh', authMiddleware, async (req, res) => {
 });
 
 // Serve static frontend in production
+const distIndex = path.join(__dirname, '../dist/index.html');
 app.use(express.static(path.join(__dirname, '../dist')));
 app.get('/{*splat}', (req, res) => {
-  res.sendFile(path.join(__dirname, '../dist/index.html'));
+  if (fs.existsSync(distIndex)) return res.sendFile(distIndex);
+  if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found' });
+  res.json({ status: 'ok', service: 'techsmm-api', api: '/api' });
 });
 
 // ─── Start ─────────────────────────────────────────────────
 app.listen(PORT, async () => {
-  console.log(`Backend running on http://localhost:${PORT}`);
+  try {
+    console.log(`Backend running on http://localhost:${PORT}`);
 
-  // Initialize exchange rate on startup
-  await getExchangeRate();
-  const rate = db.prepare('SELECT rate FROM exchange_rate WHERE id = 1').get();
-  console.log(`Exchange rate: 1 USD = ${rate?.rate || 'unknown'} TZS (markup: ${MARKUP_MULTIPLIER}x)`);
+    // Initialize exchange rate on startup
+    await getExchangeRate();
+    const rate = db.prepare('SELECT rate FROM exchange_rate WHERE id = 1').get();
+    console.log(`Exchange rate: 1 USD = ${rate?.rate || 'unknown'} TZS (markup: ${MARKUP_MULTIPLIER}x)`);
 
-  // Initialize services cache when provider credentials are configured.
-  if (TECHSMM_KEY) {
-    const services = await getServices();
-    console.log(`Cached ${Array.isArray(services) ? services.length : 0} services`);
-  } else {
-    console.warn('Skipping provider service cache; configure TECHSMM_API_KEY to enable services and orders.');
+    // Initialize services cache when provider credentials are configured.
+    // Never let provider failures crash the process.
+    if (TECHSMM_KEY) {
+      try {
+        const services = await getServices();
+        console.log(`Cached ${Array.isArray(services) ? services.length : 0} services`);
+      } catch (error) {
+        console.error('Service cache warm-up failed:', error.message);
+      }
+    } else {
+      console.warn('Skipping provider service cache; configure TECHSMM_API_KEY to enable services and orders.');
+    }
+  } catch (error) {
+    console.error('Startup task failed:', error.message);
   }
 });
