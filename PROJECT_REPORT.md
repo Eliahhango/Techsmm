@@ -2,33 +2,30 @@
 
 ## 1. TechSMM.com
 
-### Status: DEPLOYED ✅
+### Status: DEPLOYED ✅ (backend complete)
+
 - **GitHub:** https://github.com/Eliahhango/Techsmm
 - **Vercel:** https://techsmm.vercel.app
-- **Local React App:** `/home/eliah/techsmm-react`
-- **Local Mirror:** `/home/eliah/techsmm-local/www.techsmm.com`
+- **Repo:** `/home/eliah/Desktop/Techsmm`
 
 ### What's Done
 - Downloaded 115 HTML pages + 104 CDN assets from techsmm.com
 - Localized all asset paths to `public/site/techsmm.com/`
-- Built React SPA shell (Vite + React) with client-side routing
-- Fixed CSS loading flash, overflow scrollbar, path resolution bugs
-- Fixed GitHub Pages white page issue → switched to Vercel
-- Fixed `<script>` tag content appearing as visible text
-- Normalized route URLs (removed `techsmm.com/services.html/` prefixes)
-- Added `/terms` page (privacy + terms & conditions)
-- All 114 HTML route pages verified working
+- React SPA shell (Vite + React) with client-side routing and page hydration
+- Express + SQLite backend (`backend/backend/server.js`) proxying the provider API
+- Register/login/logout, JWT auth, TOTP 2FA, password reset by email token
+- Orders: place, list with pagination and status filters, cancel, refill, live status
+  polling, automatic refund on provider cancellation
+- Deposits: four payment methods, method labels, admin approve/reject
+- Reseller API v2 (`POST /api/v2`) with per-user API keys
+- Admin console: users (role/status/balance), orders, deposits, tickets, settings
+- Mass order, child panels, service updates feed, background sync jobs
+- Test suites: 39 API tests + 9 headless-browser end-to-end tests (`npm test`)
 
-### Current State
-- React app loads HTML pages via `dangerouslySetInnerHTML`
-- CDN assets loaded from `storage.perfectcdn.com`, `cdn.jsdelivr.net`, etc.
-- SPA routing works for all public pages
-
-### What's NOT Done (Next Steps)
-- **Backend/API integration** — no login, no order placement, no user dashboard
-- **Internal pages** — pages behind login (order management, API key, balance, etc.)
-- **Custom backend** — need API key from techsmm.com to build our own backend
-- **Branch** — will create a new branch for the full backend build
+### Known Limits
+- Upstream provider balance is exhausted, so live order tests use a mock provider
+- Provider requires a human to confirm cancellation of started orders
+- Email delivery for password reset is not wired to an SMTP provider yet
 
 ---
 
@@ -67,7 +64,8 @@
 
 | Site | Port | Status |
 |------|------|--------|
-| TechSMM React | 4173 | Ready |
+| TechSMM React (preview) | 4173 | Ready |
+| TechSMM API | 4000 | Ready |
 | Scouting React | 4174 | Ready |
 | TechSMM Local Mirror | 8000 | Ready |
 | Scouting Local Mirror | 8765 | Ready |
@@ -88,7 +86,6 @@
 ---
 
 ## Next Actions
-1. **TechSMM Backend** — Receive API key from user, build custom backend
-2. **TechSMM Internal Pages** — Pull login/dashboard pages
+1. **TechSMM** — Wire transactional email (SMTP) for password reset and deposit notices
+2. **TechSMM** — Top up the provider balance to exercise live order/cancel paths
 3. **Scouting.org** — Retry failed asset downloads or skip for now
-4. **Create branch** for TechSMM full backend build
