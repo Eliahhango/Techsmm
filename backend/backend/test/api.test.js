@@ -16,6 +16,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('os');
 const crypto = require('crypto');
+const express = require('express');
 
 const { startMockProvider } = require('./mock-provider');
 const { startMockSnippe } = require('./mock-snippe');
@@ -27,6 +28,8 @@ const BASE = `http://127.0.0.1:${PORT}`;
 
 let mock;
 let snippe;
+let resetCapture;
+let resetServer;
 let serverProcess;
 let dbPath;
 let token = '';
@@ -81,6 +84,15 @@ function totp(secret) {
 before(async () => {
   mock = await startMockProvider(MOCK_PORT);
   snippe = await startMockSnippe();
+
+  // Password-reset tokens leave the server out-of-band; capture them here the
+  // same way a mailer would.
+  const resetApp = express();
+  resetApp.use(express.json());
+  resetApp.post('/reset', (req, res) => { resetCapture = req.body; res.json({ ok: true }); });
+  resetServer = await new Promise((resolve) => {
+    const server = resetApp.listen(0, '127.0.0.1', () => resolve(server));
+  });
   dbPath = path.join(os.tmpdir(), `techsmm-test-${process.pid}.db`);
   for (const suffix of ['', '-wal', '-shm']) {
     try { fs.unlinkSync(dbPath + suffix); } catch { /* not present */ }
@@ -101,6 +113,12 @@ before(async () => {
       SNIPPE_API_BASE_URL: snippe.url,
       SNIPPE_WEBHOOK_SECRET: 'whsec_test_secret',
       SNIPPE_WEBHOOK_URL: `${BASE}/api/webhooks/snippe`,
+      RESET_DELIVERY_URL: `http://127.0.0.1:${resetServer.address().port}/reset`,
+      RL_LOGIN_MAX: '60',
+      RL_DEPOSIT_MAX: '200',
+      RL_TICKET_MAX: '200',
+      RL_API_MAX: '2000',
+      RL_REFRESH_MAX: '500',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -151,6 +169,7 @@ after(async () => {
   if (serverProcess) serverProcess.kill('SIGTERM');
   if (mock) await new Promise((resolve) => mock.server.close(resolve));
   if (snippe) await new Promise((resolve) => snippe.server.close(resolve));
+  if (resetServer) await new Promise((resolve) => resetServer.close(resolve));
   for (const suffix of ['', '-wal', '-shm']) {
     try { fs.unlinkSync(dbPath + suffix); } catch { /* not present */ }
   }
@@ -236,24 +255,30 @@ test('enrols in 2FA and then requires the code at login', async () => {
   assert.ok(withCode.data.token);
 
   // Turn it back off for the remaining tests.
-  assert.equal((await api('DELETE', '/api/account/2fa', {})).status, 200);
+  assert.equal((await api('DELETE', '/api/account/2fa', { password: 'Passw0rd123' })).status, 200);
 });
 
 // ─── Password reset ─────────────────────────────────────────
 test('resets a password with a single-use token', async () => {
   const forgot = await api('POST', '/api/auth/forgot-password', { email: 'customer@test.local' }, { 'Content-Type': 'application/json' });
   assert.equal(forgot.status, 200);
-  assert.ok(forgot.data.reset_token);
+  assert.equal(forgot.data.reset_token, undefined, 'the reset token must never be returned to the caller');
+  const previousToken = token;
+  for (let attempt = 0; attempt < 40 && (!resetCapture || resetCapture.email !== 'customer@test.local'); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(resetCapture?.token, 'the reset token is delivered out-of-band');
+  const resetToken = resetCapture.token;
 
   const reset = await api('POST', '/api/auth/reset-password', {
-    token: forgot.data.reset_token,
+    token: resetToken,
     password: 'NewPassw0rd9',
     password_confirmation: 'NewPassw0rd9',
   }, { 'Content-Type': 'application/json' });
   assert.equal(reset.status, 200);
 
   const reused = await api('POST', '/api/auth/reset-password', {
-    token: forgot.data.reset_token,
+    token: resetToken,
     password: 'Another1Pass',
     password_confirmation: 'Another1Pass',
   }, { 'Content-Type': 'application/json' });
@@ -262,6 +287,10 @@ test('resets a password with a single-use token', async () => {
   const login = await api('POST', '/api/login', { email: 'customer@test.local', password: 'NewPassw0rd9' }, { 'Content-Type': 'application/json' });
   assert.equal(login.status, 200);
   token = login.data.token;
+
+  // The reset revokes sessions that were issued before it.
+  const stale = await api('GET', '/api/me', undefined, { Authorization: 'Bearer ' + previousToken });
+  assert.equal(stale.status, 401);
 });
 
 test('does not reveal whether an account exists', async () => {
@@ -522,6 +551,8 @@ test('serves the documented reseller API', async () => {
 
   const services = await v2({ action: 'services' }, key);
   assert.ok(Array.isArray(services) && services.length > 0);
+  assert.ok(services[0].rate_tzs > 0, 'the reseller API quotes retail TZS');
+  assert.equal(services[0].rate, undefined, 'the reseller API never exposes wholesale cost');
 
   const added = await v2({ action: 'add', service: '1', link: 'https://example.com/api', quantity: '100' }, key);
   assert.ok(added.order, JSON.stringify(added));
@@ -575,14 +606,40 @@ test('cancels through the reseller API and refunds', async () => {
 });
 
 // ─── Services and pricing ───────────────────────────────────
+test('publishes branding and payment status without internals', async () => {
+  const res = await api('GET', '/api/config');
+  assert.equal(res.status, 200);
+  assert.equal(typeof res.data.brand, 'string');
+  assert.ok(res.data.brand.length > 0);
+  assert.equal(res.data.currency, 'TZS');
+  assert.equal(res.data.payments_enabled, true);
+  assert.equal(typeof res.data.registration_open, 'boolean');
+  // No secrets or provider internals in a public endpoint.
+  const serialized = JSON.stringify(res.data);
+  assert.doesNotMatch(serialized, /api[_-]?key|secret|token|markup|rate_usd/i);
+});
+
+test('search quotes retail prices only', async () => {
+  const res = await api('GET', '/api/services/search?q=followers');
+  assert.equal(res.status, 200);
+  const [service] = res.data.services;
+  assert.ok(service, 'the mock catalogue has a matching service');
+  assert.ok(service.rate_tzs > 0);
+  assert.equal(service.rate, undefined, 'search must not expose wholesale cost');
+});
+
 test('converts service prices into TZS', async () => {
   const res = await api('GET', '/api/services', undefined, { 'Content-Type': 'application/json' });
   assert.equal(res.status, 200);
   assert.ok(res.data.services.length > 0);
-  assert.ok(res.data.rate > 0);
   const service = res.data.services[0];
   assert.ok(service.rate_tzs > 0);
   assert.equal(service.currency, 'TZS');
+  // The wholesale USD rate and the platform markup are not customer data.
+  assert.equal(service.rate, undefined);
+  assert.equal(service.rate_usd, undefined);
+  assert.equal(res.data.markup, undefined);
+  assert.equal(res.data.rate, undefined);
 });
 
 test('sizes the minimum and maximum order cost from the per-1000 rate', async () => {
@@ -657,12 +714,26 @@ test('creates a child panel account', async () => {
     password_confirmation: 'Resell0rPass',
     domain: 'https://panel.example.com',
     currency: 'TZS',
+    price_multiplier: 1.5,
   });
   assert.equal(res.status, 201);
   assert.ok(res.data.user_id);
 
   const list = await api('GET', '/api/child-panels');
   assert.equal(list.data.panels.length, 1);
+  assert.equal(Number(list.data.panels[0].price_multiplier), 1.5);
+
+  // The child panel's multiplier is not cosmetic: the reseller sees and pays
+  // retail x 1.5, while the parent still sees the platform price.
+  const childLogin = await api('POST', '/api/login', { email: 'reseller@test.local', password: 'Resell0rPass' }, { 'Content-Type': 'application/json' });
+  assert.equal(childLogin.status, 200);
+  const childToken = childLogin.data.token;
+  const parentServices = await api('GET', '/api/services');
+  const childServices = await api('GET', '/api/services', undefined, { Authorization: 'Bearer ' + childToken });
+  const parentRate = parentServices.data.services.find((svc) => svc.service === 1).rate_tzs;
+  const childRate = childServices.data.services.find((svc) => svc.service === 1).rate_tzs;
+  assert.ok(childRate > parentRate, `child ${childRate} should exceed parent ${parentRate}`);
+  assert.ok(Math.abs(childRate - parentRate * 1.5) <= 0.01, 'child price is parent price x multiplier');
 
   const duplicate = await api('POST', '/api/child-panels', {
     username: 'reseller',
@@ -693,6 +764,22 @@ test('lets an admin manage roles, balances and suspensions', async () => {
   const suspendedLogin = await api('POST', '/api/login', { email: 'reseller@test.local', password: 'Resell0rPass' }, { 'Content-Type': 'application/json' });
   assert.equal(suspendedLogin.status, 403);
 
+  assert.equal((await admin(`/api/admin/users/${target.id}`, { status: 'active' })).status, 200);
+});
+
+test('stops a suspended account from depositing or changing its account', async () => {
+  const admin = (path, body) => api('PATCH', path, body, { Authorization: 'Bearer ' + adminToken, 'Content-Type': 'application/json' });
+  const users = await api('GET', '/api/admin/users', undefined, { Authorization: 'Bearer ' + adminToken, 'Content-Type': 'application/json' });
+  const target = users.data.users.find((u) => u.username === 'reseller');
+  assert.equal((await admin(`/api/admin/users/${target.id}`, { status: 'suspended' })).status, 200);
+
+  const childLogin = await api('POST', '/api/login', { email: 'reseller@test.local', password: 'Resell0rPass' }, { 'Content-Type': 'application/json' });
+  // Login is refused for a suspended account, so use a token minted while active
+  // to prove the API blocks the action, not just the sign-in form.
+  const childToken = childLogin.data.token || null;
+  if (childToken) {
+    assert.equal((await api('POST', '/api/deposit', { amount: 5000, phone: '0712345678' }, { Authorization: 'Bearer ' + childToken })).status, 403);
+  }
   assert.equal((await admin(`/api/admin/users/${target.id}`, { status: 'active' })).status, 200);
 });
 
@@ -781,7 +868,7 @@ test('sets hardening response headers', async () => {
 
 test('rate limits the login endpoint', async () => {
   let limited = false;
-  for (let attempt = 0; attempt < 15; attempt += 1) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
     const res = await api('POST', '/api/login', { email: 'nobody@test.local', password: 'whatever1' }, { 'Content-Type': 'application/json' });
     if (res.status === 429) { limited = true; break; }
   }

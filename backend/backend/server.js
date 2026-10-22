@@ -12,7 +12,15 @@ const cookieParser = require('cookie-parser');
 const app = express();
 const PORT = Number(process.env.PORT) || 4000;
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
-if (!process.env.JWT_SECRET) console.warn('JWT_SECRET is not configured; tokens will reset when the server restarts.');
+if (!process.env.JWT_SECRET) {
+  if (process.env.NODE_ENV === 'production') {
+    console.error('FATAL: JWT_SECRET must be set in production.');
+    process.exit(1);
+  }
+  console.warn('JWT_SECRET is not configured; tokens will reset when the server restarts.');
+}
+const RESET_DELIVERY_URL = process.env.RESET_DELIVERY_URL || '';
+const ALLOW_REGISTRATION = process.env.ALLOW_REGISTRATION !== 'false';
 const TECHSMM_API = process.env.TECHSMM_API_URL || 'https://my.techsmm.com/api/v2';
 const TECHSMM_KEY = process.env.TECHSMM_API_KEY || '';
 if (!TECHSMM_KEY) console.warn('TECHSMM_API_KEY is not configured; provider requests will fail safely.');
@@ -31,6 +39,7 @@ const SNIPPE_ENABLED = Boolean(SNIPPE.apiKey);
 const MIN_DEPOSIT_TZS = Number(process.env.MIN_DEPOSIT_TZS) > 0 ? Number(process.env.MIN_DEPOSIT_TZS) : 1000;
 const MAX_DEPOSIT_TZS = Number(process.env.MAX_DEPOSIT_TZS) > 0 ? Number(process.env.MAX_DEPOSIT_TZS) : 100000000;
 const RATE_REFRESH_MS = 60 * 60 * 1000;          // exchange rate refresh: every hour
+const FX_AUTO_REFRESH = process.env.FX_AUTO_REFRESH !== 'false'; // false pins the DB rate
 const SERVICES_REFRESH_MS = 6 * 60 * 60 * 1000;   // provider services snapshot: every 6 hours
 const ORDER_POLL_MS = 60 * 1000;                  // open-order status poll: every minute
 const PROVIDER_ORDER_BATCH = 100;                // provider accepts up to 100 ids per status call
@@ -170,6 +179,8 @@ addColumn('users', 'status', "TEXT NOT NULL DEFAULT 'active'");
 addColumn('users', 'twofa_secret', 'TEXT');
 addColumn('users', 'twofa_enabled', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('users', 'twofa_pending_secret', 'TEXT');
+// Bumped on password change/reset so older JWTs stop working.
+addColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('users', 'parent_id', 'INTEGER');
 addColumn('orders', 'refunded', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('orders', 'rate_used', 'REAL');
@@ -184,6 +195,7 @@ addColumn('deposits', 'approved_at', 'DATETIME');
 addColumn('deposits', 'provider', 'TEXT');
 addColumn('deposits', 'provider_reference', 'TEXT');
 addColumn('deposits', 'phone', 'TEXT');
+addColumn('audit_logs', 'details', 'TEXT');
 addColumn('deposits', 'paid_tzs', 'REAL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS deposits_provider_reference ON deposits(provider_reference) WHERE provider_reference IS NOT NULL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_api_key_unique ON users(api_key) WHERE api_key IS NOT NULL');
@@ -221,7 +233,12 @@ if (adminEmail) {
 
 // ─── Middleware ─────────────────────────────────────────────
 const allowedOrigins = new Set((process.env.CORS_ORIGINS || 'http://localhost:5173').split(',').map((origin) => origin.trim()).filter(Boolean));
-app.set('trust proxy', 1);
+// Only trust X-Forwarded-For when the deployment actually sits behind a proxy;
+// otherwise any client could spoof its IP and bypass every rate limit.
+if (process.env.TRUST_PROXY) {
+  const value = process.env.TRUST_PROXY;
+  app.set('trust proxy', value === 'true' ? 1 : (Number(value) || value));
+}
 // Same-origin requests are always allowed: when this process serves the SPA
 // itself, the browser still sends an Origin header on POST, and that origin is
 // this server's own host — not necessarily in CORS_ORIGINS.
@@ -293,17 +310,29 @@ app.use('/api/register', rateLimit({ windowMs: 60 * 60 * 1000, max: limitMax('RL
 app.use('/api/auth', rateLimit({ windowMs: 60 * 60 * 1000, max: limitMax('RL_AUTH_MAX', 10) }));
 app.use('/api/order', rateLimit({ windowMs: 60 * 60 * 1000, max: limitMax('RL_ORDER_MAX', 60) }));
 app.use('/api/mass-order', rateLimit({ windowMs: 60 * 60 * 1000, max: limitMax('RL_MASS_ORDER_MAX', 10) }));
+app.use('/api/deposit', rateLimit({ windowMs: 60 * 60 * 1000, max: limitMax('RL_DEPOSIT_MAX', 10) }));
+app.use('/api/tickets', rateLimit({ windowMs: 60 * 60 * 1000, max: limitMax('RL_TICKET_MAX', 20) }));
+app.use('/api/v2', rateLimit({ windowMs: 60 * 1000, max: limitMax('RL_API_MAX', 120) }));
+app.use('/api/orders/refresh', rateLimit({ windowMs: 60 * 1000, max: limitMax('RL_REFRESH_MAX', 12) }));
 
 function authMiddleware(req, res, next) {
-  const token = req.headers.authorization?.replace('Bearer ', '') || req.cookies?.token;
+  const header = String(req.headers.authorization || '');
+  const token = (header.startsWith('Bearer ') ? header.slice(7) : header) || req.cookies?.token;
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
+  let decoded;
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = decoded;
-    next();
+    decoded = jwt.verify(token, JWT_SECRET);
   } catch {
     return res.status(401).json({ error: 'Invalid token' });
   }
+  // A password change or reset bumps token_version, invalidating older sessions.
+  const account = db.prepare('SELECT token_version FROM users WHERE id = ?').get(decoded.id);
+  if (!account) return res.status(401).json({ error: 'Invalid token' });
+  if ((Number(decoded.tv) || 0) !== (Number(account.token_version) || 0)) {
+    return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+  }
+  req.user = decoded;
+  next();
 }
 
 // Resolves the live user row and rejects suspended accounts.
@@ -368,7 +397,7 @@ async function getExchangeRate({ force = false } = {}) {
   }
 
   try {
-    const resp = await fetch('https://open.er-api.com/v6/latest/USD');
+    const resp = await fetch('https://open.er-api.com/v6/latest/USD', { signal: AbortSignal.timeout(10000) });
     const data = await resp.json();
     const rate = Number(data.rates?.TZS);
     if (Number.isFinite(rate) && rate > 0) {
@@ -577,19 +606,47 @@ function recordServiceUpdates(next, previous) {
   }
 }
 
-function convertServices(services) {
+function resellerMultiplierFor(userId) {
+  if (!userId) return 1;
+  const panel = db.prepare('SELECT price_multiplier FROM child_panels WHERE user_id = ?').get(userId);
+  const multiplier = Number(panel?.price_multiplier);
+  return Number.isFinite(multiplier) && multiplier >= 1 && multiplier <= 20 ? multiplier : 1;
+}
+
+// Never expose the provider's wholesale USD rate: only the retail TZS price the
+// caller would actually pay (a reseller's child panel adds its own multiplier).
+function convertServices(services, multiplier = 1) {
   const rate = storedRate();
-  const markup = getMarkup();
-  return services.map(s => ({
-    ...s,
-    rate_tzs: retailRateTzs(s, rate, markup),
-    // rate is charged per 1000 units, so a minimum order costs
-    // (min / 1000) * rate * exchange * markup — the rate itself must be included.
-    min_tzs: Math.ceil((parseFloat(s.rate) / 1000) * parseFloat(s.min || 0) * rate * markup),
-    max_tzs: Math.ceil((parseFloat(s.rate) / 1000) * parseFloat(s.max || 0) * rate * markup),
-    rate_usd: s.rate,
-    currency: 'TZS',
-  }));
+  const markup = getMarkup() * multiplier;
+  return services.map((s) => {
+    const rateTzs = retailRateTzs(s, rate, markup);
+    return {
+      service: s.service,
+      name: s.name,
+      type: s.type,
+      category: s.category,
+      min: s.min,
+      max: s.max,
+      refill: s.refill,
+      cancel: s.cancel,
+      rate_tzs: rateTzs,
+      min_tzs: Math.ceil((rateTzs * Number(s.min || 0)) / 1000),
+      max_tzs: Math.ceil((rateTzs * Number(s.max || 0)) / 1000),
+      currency: 'TZS',
+    };
+  });
+}
+
+function optionalUserId(req) {
+  const header = String(req.headers.authorization || '');
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!token) return null;
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const account = db.prepare('SELECT token_version FROM users WHERE id = ?').get(decoded.id);
+    if (!account || (Number(decoded.tv) || 0) !== (Number(account.token_version) || 0)) return null;
+    return decoded.id;
+  } catch { return null; }
 }
 
 // ─── Order pricing / placement ─────────────────────────────
@@ -606,9 +663,9 @@ function retailRateTzs(service, rate, markup) {
   return Math.round(parseFloat(service.rate) * rate * markup * 100) / 100;
 }
 
-function priceOrder(service, quantity) {
+function priceOrder(service, quantity, multiplier = 1) {
   const rate = storedRate();
-  const markup = getMarkup();
+  const markup = getMarkup() * multiplier;
   const rateTzs = retailRateTzs(service, rate, markup);
   const chargeUsd = (parseFloat(service.rate) / 1000) * quantity; // provider cost
   const chargeTzs = Math.max(1, Math.ceil((rateTzs * quantity) / 1000));
@@ -618,6 +675,7 @@ function priceOrder(service, quantity) {
 function validateOrderInput(serviceId, link, quantity) {
   if (!positiveInteger(serviceId)) return 'service_id must be a positive whole number';
   if (!link || typeof link !== 'string') return 'A valid order link is required';
+  if (link.length > 2048) return 'Order link is too long (max 2048 characters)';
   if (!positiveInteger(quantity)) return 'quantity must be a positive whole number';
   let parsedLink;
   try { parsedLink = new URL(link); } catch { return 'A valid order link is required'; }
@@ -642,7 +700,8 @@ async function placeOrderForUser(userId, { serviceId, link, quantity }) {
   const quantityError = validateQuantityForService(service, quantity);
   if (quantityError) return { status: 400, error: quantityError };
 
-  const { rate, markup, chargeUsd, chargeTzs } = priceOrder(service, quantity);
+  const multiplier = resellerMultiplierFor(userId);
+  const { rate, markup, chargeUsd, chargeTzs } = priceOrder(service, quantity, multiplier);
   if (!Number.isFinite(chargeTzs) || chargeTzs <= 0) return { status: 400, error: 'Unable to calculate order price' };
 
   const debited = db.prepare('UPDATE users SET balance_tzs = balance_tzs - ? WHERE id = ? AND balance_tzs >= ?')
@@ -669,11 +728,20 @@ async function placeOrderForUser(userId, { serviceId, link, quantity }) {
     return { status: 400, error: 'Order failed', details: providerResult };
   }
 
-  const orderResult = db.prepare(
-    `INSERT INTO orders (user_id, techsmm_order_id, service_id, link, quantity, charge_tzs, charge_usd, status, rate_used, markup)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)`
-  ).run(userId, String(providerResult.order), serviceId, link, quantity, chargeTzs, chargeUsd, rate, markup);
-  audit(userId, 'order.placed', 'order', orderResult.lastInsertRowid);
+  let orderResult;
+  try {
+    orderResult = db.prepare(
+      `INSERT INTO orders (user_id, techsmm_order_id, service_id, link, quantity, charge_tzs, charge_usd, status, rate_used, markup)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)`
+    ).run(userId, String(providerResult.order), serviceId, link, quantity, chargeTzs, chargeUsd, rate, markup);
+    audit(userId, 'order.placed', 'order', orderResult.lastInsertRowid);
+  } catch (error) {
+    // The provider accepted the order but the local record failed; returning the
+    // money is the only outcome the customer can verify. Log loudly for staff.
+    db.prepare('UPDATE users SET balance_tzs = balance_tzs + ? WHERE id = ?').run(chargeTzs, userId);
+    console.error(`Order recorded at provider ${providerResult.order} but failed locally: ${error.message}`);
+    return { status: 500, error: 'The order was not recorded. Your balance has been restored.' };
+  }
 
   return {
     status: 201,
@@ -719,6 +787,7 @@ function refundOrder(order, { full = false } = {}) {
 // Auth: Register
 app.post('/api/register', async (req, res) => {
   try {
+    if (!ALLOW_REGISTRATION) return res.status(403).json({ error: 'Registration is closed. Contact support for an account.' });
     const username = String(req.body.username || '').trim();
     const email = normalizeEmail(req.body.email);
     const password = String(req.body.password || '');
@@ -732,9 +801,12 @@ app.post('/api/register', async (req, res) => {
     const hash = await bcrypt.hash(password, 10);
     const result = db.prepare('INSERT INTO users (username, email, password) VALUES (?, ?, ?)').run(username, email, hash);
 
-    const token = jwt.sign({ id: result.lastInsertRowid, username, email }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: result.lastInsertRowid, username, email, tv: 0 }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ token, user: { id: result.lastInsertRowid, username, email, balance_tzs: 0 } });
   } catch (e) {
+    if (/UNIQUE constraint failed/i.test(e.message)) {
+      return res.status(409).json({ error: 'That username or email is already registered' });
+    }
     console.error('Registration failed:', e.message);
     res.status(500).json({ error: 'Unable to create account' });
   }
@@ -759,7 +831,7 @@ app.post('/api/login', async (req, res) => {
       if (!verifyTotp(user.twofa_secret, code)) return res.status(401).json({ error: 'Invalid two-factor code', requires_2fa: true });
     }
 
-    const token = jwt.sign({ id: user.id, username: user.username, email: user.email }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, username: user.username, email: user.email, tv: Number(user.token_version) || 0 }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ token, user: { id: user.id, username: user.username, email: user.email, balance_tzs: user.balance_tzs, role: user.role } });
   } catch (e) {
     console.error('Login failed:', e.message);
@@ -781,14 +853,21 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       db.prepare('INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)')
         .run(user.id, tokenHash, expiresAt);
       audit(user.id, 'password.reset_requested', 'user', user.id);
-      console.log(`Password reset token for ${email}: ${token}`);
-      // No mail transport is configured; the token is returned so the deployment can wire one in.
-      return res.json({
-        success: true,
-        message: 'If that account exists, a reset token has been issued.',
-        reset_token: token,
-        expires_at: new Date(expiresAt).toISOString(),
-      });
+      // The token never travels in the HTTP response: returning it would let
+      // anyone who knows an email address take over the account. Deliver it by
+      // mail/webhook; the console fallback exists only for local development.
+      if (RESET_DELIVERY_URL) {
+        fetch(RESET_DELIVERY_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, token, expires_at: new Date(expiresAt).toISOString() }),
+          signal: AbortSignal.timeout(10000),
+        }).catch((error) => console.error('Reset delivery failed:', error.message));
+      } else if (process.env.NODE_ENV !== 'production') {
+        console.log(`Password reset token for ${email}: ${token}`);
+      } else {
+        console.warn('RESET_DELIVERY_URL is not configured; reset token was generated but not delivered.');
+      }
     }
 
     // Always answer identically so the endpoint cannot be used to enumerate accounts.
@@ -818,7 +897,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
 
     const hash = await bcrypt.hash(password, 12);
     const apply = db.transaction(() => {
-      db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hash, record.user_id);
+      db.prepare('UPDATE users SET password = ?, token_version = token_version + 1 WHERE id = ?').run(hash, record.user_id);
       db.prepare("UPDATE password_resets SET used_at = datetime('now') WHERE id = ?").run(record.id);
     });
     apply();
@@ -837,7 +916,7 @@ app.get('/api/me', authMiddleware, (req, res) => {
   res.json({ user });
 });
 
-app.put('/api/account/password', authMiddleware, async (req, res) => {
+app.put('/api/account/password', authMiddleware, loadActiveUser, async (req, res) => {
   try {
     const currentPassword = String(req.body.current_password || '');
     const newPassword = String(req.body.password || '');
@@ -848,16 +927,19 @@ app.put('/api/account/password', authMiddleware, async (req, res) => {
     if (validationError) return res.status(400).json({ error: validationError });
     if (newPassword !== confirmation) return res.status(400).json({ error: 'Passwords do not match' });
     const hash = await bcrypt.hash(newPassword, 12);
-    db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hash, req.user.id);
+    db.prepare('UPDATE users SET password = ?, token_version = token_version + 1 WHERE id = ?').run(hash, req.user.id);
     audit(req.user.id, 'password.changed', 'user', req.user.id);
-    res.json({ success: true });
+    const refreshed = db.prepare('SELECT token_version FROM users WHERE id = ?').get(req.user.id);
+    // Hand back a fresh token so the caller is not logged out by its own action.
+    const token = jwt.sign({ id: req.user.id, username: req.user.username, email: req.user.email, tv: refreshed.token_version }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ success: true, token });
   } catch (e) {
     console.error('Password change failed:', e.message);
     res.status(500).json({ error: 'Unable to change password' });
   }
 });
 
-app.put('/api/account/email', authMiddleware, async (req, res) => {
+app.put('/api/account/email', authMiddleware, loadActiveUser, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
     const password = String(req.body.password || '');
@@ -880,7 +962,7 @@ app.get('/api/account/api-key', authMiddleware, (req, res) => {
   res.json({ api_key: user?.api_key || null });
 });
 
-app.post('/api/account/api-key', authMiddleware, (req, res) => {
+app.post('/api/account/api-key', authMiddleware, loadActiveUser, (req, res) => {
   try {
     const apiKey = crypto.randomBytes(32).toString('hex');
     db.prepare('UPDATE users SET api_key = ? WHERE id = ?').run(apiKey, req.user.id);
@@ -892,7 +974,7 @@ app.post('/api/account/api-key', authMiddleware, (req, res) => {
   }
 });
 
-app.delete('/api/account/api-key', authMiddleware, (req, res) => {
+app.delete('/api/account/api-key', authMiddleware, loadActiveUser, (req, res) => {
   try {
     db.prepare('UPDATE users SET api_key = NULL WHERE id = ?').run(req.user.id);
     audit(req.user.id, 'api_key.revoked', 'user', req.user.id);
@@ -995,7 +1077,12 @@ app.post('/api/account/2fa/approve', authMiddleware, (req, res) => {
   }
 });
 
-app.delete('/api/account/2fa', authMiddleware, (req, res) => {
+app.delete('/api/account/2fa', authMiddleware, loadActiveUser, async (req, res) => {
+  const password = String(req.body?.password || '');
+  const user = db.prepare('SELECT password FROM users WHERE id = ?').get(req.user.id);
+  if (!user || !(await bcrypt.compare(password, user.password))) {
+    return res.status(400).json({ error: 'Current password is required to disable two-factor authentication' });
+  }
   db.prepare('UPDATE users SET twofa_secret = NULL, twofa_pending_secret = NULL, twofa_enabled = 0 WHERE id = ?').run(req.user.id);
   audit(req.user.id, 'twofa.disabled', 'user', req.user.id);
   res.json({ success: true });
@@ -1023,7 +1110,7 @@ app.get('/api/services', async (req, res) => {
   try {
     const services = await getServices();
     if (!Array.isArray(services)) return res.status(500).json({ error: 'Failed to fetch services' });
-    const converted = convertServices(services);
+    const converted = convertServices(services, resellerMultiplierFor(optionalUserId(req)));
 
     const categories = {};
     converted.forEach(s => {
@@ -1032,7 +1119,7 @@ app.get('/api/services', async (req, res) => {
       categories[cat].push(s);
     });
 
-    res.json({ services: converted, categories, rate: storedRate(), markup: getMarkup() });
+    res.json({ services: converted, categories, currency: 'TZS' });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -1045,27 +1132,16 @@ app.get('/api/exchange-rate', authMiddleware, async (req, res) => {
 
 app.get('/api/services/search', async (req, res) => {
   try {
-    const q = (req.query.q || '').toLowerCase().trim();
+    const q = String(req.query.q || '').toLowerCase().trim().slice(0, 100);
     if (!q) return res.json({ services: [] });
     const services = await getServices();
     if (!Array.isArray(services)) return res.json({ services: [] });
-    const rate = storedRate();
-    const markup = getMarkup();
-    const results = services
+    // Search prices come from the same converter as the catalogue, so the quote
+    // matches the order form and never exposes the wholesale USD rate.
+    const results = convertServices(services, resellerMultiplierFor(optionalUserId(req)))
       .filter(s => (s.name || '').toLowerCase().includes(q) || String(s.service).includes(q) || (s.category || '').toLowerCase().includes(q))
-      .slice(0, 50)
-      .map(s => ({
-        service: s.service,
-        name: s.name,
-        category: s.category,
-        rate: s.rate,
-        rate_tzs: Math.ceil(parseFloat(s.rate) * rate * markup),
-        min: s.min,
-        max: s.max,
-        refill: s.refill,
-        cancel: s.cancel,
-      }));
-    res.json({ services: results });
+      .slice(0, 50);
+    res.json({ services: results, currency: 'TZS' });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -1164,6 +1240,19 @@ function verifySnippeWebhook(rawBody, headers) {
   return { ok: false, reason: 'signature mismatch' };
 }
 
+// Public deployment identity: everything a logged-out visitor may know.
+app.get('/api/config', (req, res) => {
+  res.json({
+    brand: process.env.BRAND_NAME || 'TechSMM',
+    support_email: process.env.SUPPORT_EMAIL || '',
+    support_phone: process.env.SUPPORT_PHONE || '',
+    currency: 'TZS',
+    registration_open: ALLOW_REGISTRATION,
+    payments_enabled: SNIPPE_ENABLED,
+    min_deposit_tzs: Math.max(MIN_DEPOSIT_TZS, SNIPPE_MIN_TZS),
+  });
+});
+
 app.get('/api/payment-methods', (req, res) => {
   res.json({
     provider: 'snippe',
@@ -1175,7 +1264,7 @@ app.get('/api/payment-methods', (req, res) => {
 });
 
 // ─── Deposits ──────────────────────────────────────────────
-app.post('/api/deposit', authMiddleware, async (req, res) => {
+app.post('/api/deposit', authMiddleware, loadActiveUser, async (req, res) => {
   try {
     const amount = Number(req.body.amount);
     if (!Number.isSafeInteger(amount) || amount < Math.max(MIN_DEPOSIT_TZS, SNIPPE_MIN_TZS) || amount > MAX_DEPOSIT_TZS) {
@@ -1445,6 +1534,8 @@ app.post('/api/orders/refresh', authMiddleware, async (req, res) => {
   }
 });
 
+const ALLOWED_ORDER_STATUSES = new Set(['Pending', 'Processing', 'In progress', 'Completed', 'Partial', 'Canceled']);
+
 // Shared status sync: applies provider status and handles refunds.
 async function syncOrderStatuses(orders) {
   if (!orders.length) return 0;
@@ -1460,7 +1551,11 @@ async function syncOrderStatuses(orders) {
     const providerStatus = extractProviderStatus(entries, order.techsmm_order_id);
     if (!providerStatus || !providerStatus.status) continue;
 
-    const nextStatus = providerStatus.status;
+    const nextStatus = String(providerStatus.status);
+    if (!ALLOWED_ORDER_STATUSES.has(nextStatus)) {
+      console.warn(`Ignoring unknown provider status "${nextStatus}" for order ${order.id}`);
+      continue;
+    }
     const nextStart = providerStatus.start_count || '0';
     const nextRemains = providerStatus.remains || '0';
 
@@ -1608,7 +1703,7 @@ app.get('/api/updates', (req, res) => {
 });
 
 // ─── Tickets ───────────────────────────────────────────────
-app.post('/api/tickets', authMiddleware, (req, res) => {
+app.post('/api/tickets', authMiddleware, loadActiveUser, (req, res) => {
   try {
     const subject = String(req.body.subject || '').trim();
     const message = String(req.body.message || '').trim();
@@ -1664,7 +1759,7 @@ app.get('/api/tickets/:id', authMiddleware, (req, res) => {
   res.json({ ticket, messages });
 });
 
-app.post('/api/tickets/:id/messages', authMiddleware, (req, res) => {
+app.post('/api/tickets/:id/messages', authMiddleware, loadActiveUser, (req, res) => {
   try {
     const ticketId = Number(req.params.id);
     const message = String(req.body.message || '').trim();
@@ -1720,9 +1815,10 @@ app.patch('/api/admin/users/:id', adminMiddleware, (req, res) => {
     let balanceDelta = 0;
     if (req.body.balance_delta !== undefined) {
       balanceDelta = Number(req.body.balance_delta);
-      if (!Number.isFinite(balanceDelta) || Math.abs(balanceDelta) > 100000000) {
-        return res.status(400).json({ error: 'Balance adjustment is out of range' });
+      if (!Number.isFinite(balanceDelta) || !Number.isInteger(balanceDelta) || Math.abs(balanceDelta) > 100000000) {
+        return res.status(400).json({ error: 'Balance adjustment must be a whole number within range' });
       }
+      if (balanceDelta === 0) return res.status(400).json({ error: 'Balance adjustment cannot be zero' });
     }
 
     const apply = db.transaction(() => {
@@ -1730,8 +1826,9 @@ app.patch('/api/admin/users/:id', adminMiddleware, (req, res) => {
       if (updates.status) db.prepare('UPDATE users SET status = ? WHERE id = ?').run(updates.status, userId);
       if (balanceDelta !== 0) db.prepare('UPDATE users SET balance_tzs = MAX(0, balance_tzs + ?) WHERE id = ?').run(balanceDelta, userId);
       if (balanceDelta !== 0) {
-        db.prepare('INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id) VALUES (?, ?, ?, ?)')
-          .run(req.user.id, 'user.balance_adjusted', 'user', String(userId));
+        const after = db.prepare('SELECT balance_tzs FROM users WHERE id = ?').get(userId).balance_tzs;
+        db.prepare('INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?)')
+          .run(req.user.id, 'user.balance_adjusted', 'user', String(userId), JSON.stringify({ delta: balanceDelta, after }));
       }
     });
     apply();
@@ -1910,7 +2007,15 @@ app.put('/api/admin/settings', adminMiddleware, (req, res) => {
       setSetting('markup_multiplier', markup);
       audit(req.user.id, 'settings.updated', 'setting', 'markup_multiplier');
     }
-    res.json({ success: true, markup_multiplier: getMarkup() });
+    if (req.body.exchange_rate !== undefined) {
+      const rate = Number(req.body.exchange_rate);
+      if (!Number.isFinite(rate) || rate < 100 || rate > 100000) {
+        return res.status(400).json({ error: 'Exchange rate must be between 100 and 100,000 TZS per USD' });
+      }
+      db.prepare(`INSERT OR REPLACE INTO exchange_rate (id, rate, updated_at) VALUES (1, ?, datetime('now'))`).run(rate);
+      audit(req.user.id, 'settings.updated', 'setting', 'exchange_rate');
+    }
+    res.json({ success: true, markup_multiplier: getMarkup(), exchange_rate: storedRate() });
   } catch (e) {
     console.error('Admin settings update failed:', e.message);
     res.status(500).json({ error: 'Unable to update settings' });
@@ -1930,7 +2035,7 @@ app.post('/api/v2', async (req, res) => {
   try {
     if (action === 'services') {
       const services = await getServices();
-      return res.json(services);
+      return res.json(convertServices(services, resellerMultiplierFor(owner.id)));
     }
 
     if (action === 'balance') {
@@ -2045,6 +2150,22 @@ const distIndex = path.join(staticDir, 'index.html');
 if (fs.existsSync(staticDir)) {
   app.use(express.static(staticDir));
 }
+// Liveness/readiness probe for load balancers and uptime monitors.
+app.get('/api/health', (req, res) => {
+  let database = false;
+  try { db.prepare('SELECT 1').get(); database = true; } catch { database = false; }
+  const cached = db.prepare('SELECT COUNT(*) AS count FROM services_cache').get();
+  res.status(database ? 200 : 503).json({
+    status: database ? 'ok' : 'degraded',
+    uptime_seconds: Math.floor(process.uptime()),
+    database,
+    provider_configured: Boolean(TECHSMM_KEY),
+    payments_configured: SNIPPE_ENABLED,
+    services_cached: Number(cached?.count || 0),
+    currency: 'TZS',
+  });
+});
+
 app.get('/{*splat}', (req, res) => {
   // Unknown API routes must answer with JSON, never with the SPA shell.
   if (req.path === '/api' || req.path.startsWith('/api/')) {
@@ -2079,6 +2200,7 @@ const orderPoller = setInterval(pollOpenOrders, ORDER_POLL_MS);
 orderPoller.unref();
 
 const rateRefresher = setInterval(() => {
+  if (!FX_AUTO_REFRESH) return;
   getExchangeRate({ force: true }).catch(error => console.error('Rate refresh failed:', error.message));
 }, RATE_REFRESH_MS);
 rateRefresher.unref();

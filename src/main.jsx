@@ -4,8 +4,9 @@ import './styles.css'
 
 const SITE_ROOT = new URL('site/techsmm.com/', window.location.href).pathname
 
+// The catalogue and the provider update feed are public: they are the shop
+// window. Anything that touches a wallet or an order requires a session.
 const PROTECTED_PATHS = [
-  '/services',
   '/dashboard',
   '/account',
   '/addfunds',
@@ -13,7 +14,6 @@ const PROTECTED_PATHS = [
   '/massorder',
   '/orders',
   '/tickets',
-  '/updates',
   '/api-dashboard',
   '/admin',
 ]
@@ -129,30 +129,48 @@ async function fetchCurrentUser() {
   } catch { return null }
 }
 
+// ─── Public deployment config (branding, contacts, signup) ─
+let PUBLIC_CONFIG = null
+async function loadPublicConfig() {
+  if (PUBLIC_CONFIG) return PUBLIC_CONFIG
+  try {
+    const resp = await fetch('/api/config')
+    if (resp.ok) PUBLIC_CONFIG = await resp.json()
+  } catch { }
+  return PUBLIC_CONFIG || { brand: 'TechSMM', support_email: '', support_phone: '', registration_open: true, currency: 'TZS' }
+}
+
+function brandName(config) {
+  return (config && config.brand) || 'TechSMM'
+}
+
+function titleForPath(pathname, brand) {
+  const section = pathname.replace(/\/+$/, '')
+  if (!section || section === '') return `${brand} — Social Media Marketing Panel`
+  if (section.startsWith('/services')) return `Services · ${brand}`
+  if (section.startsWith('/orders')) return `Orders · ${brand}`
+  if (section.startsWith('/addfunds')) return `Add funds · ${brand}`
+  if (section.startsWith('/dashboard')) return `Dashboard · ${brand}`
+  if (section.startsWith('/account')) return `Account · ${brand}`
+  if (section.startsWith('/api')) return `API · ${brand}`
+  if (section.startsWith('/tickets')) return `Support · ${brand}`
+  if (section.startsWith('/updates')) return `Updates · ${brand}`
+  if (section.startsWith('/child-panel')) return `Child panels · ${brand}`
+  return `${brand}`
+}
+
 // ─── Replace hardcoded user data in HTML ───────────────────
 function replaceHardcodedData(doc, user) {
   if (!user) return
 
-  // 1. Replace username in sidebar h5 elements
-  doc.querySelectorAll('.v2_user_info h5, .sidebar h5, .user_info h5').forEach((el) => {
-    if (el.textContent.trim() === 'elitechwiz') el.textContent = user.username
-  })
-
-  // 2. Replace balance in sidebar balance span only
-  const balanceText = `TSH ${Number(user.balance_tzs || 0).toLocaleString()}`
-  doc.querySelectorAll('.balance, .user_balance .balance, .user_balance span').forEach((el) => {
-    el.textContent = balanceText
-  })
-
-  // 3. Replace email in info cards
-  doc.querySelectorAll('.user_info h4, .text_info h4').forEach((el) => {
-    if (el.textContent.trim() === 'hangoeliah@gmail.com') el.textContent = user.email || ''
-  })
-
-  // 4. Replace user ID in info cards
-  doc.querySelectorAll('.user_info h4, .text_info h4').forEach((el) => {
-    if (el.textContent.trim() === '13792') el.textContent = String(user.id || '')
-  })
+  // The mirrored pages ship neutral placeholders; every account value comes from
+  // /api/me. data-hydrate is the explicit contract, the class selectors catch the
+  // older markup that predates it.
+  const setText = (selector, value) => doc.querySelectorAll(selector).forEach((el) => { el.textContent = value })
+  setText('[data-hydrate="username"], .v2_user_info h5', user.username || 'Account')
+  setText('[data-hydrate="balance"], .balance', `TSH ${Number(user.balance_tzs || 0).toLocaleString()}`)
+  setText('[data-hydrate="user-id"]', String(user.id || ''))
+  setText('[data-hydrate="email"]', user.email || '')
 
   const accountFields = doc.querySelectorAll('#accountpage input[readonly]')
   if (accountFields[0]) accountFields[0].value = user.username
@@ -169,43 +187,45 @@ function replaceHardcodedData(doc, user) {
     el.textContent = el.textContent.replace(/fav_user_name\s*=\s*"[^"]*"/, `fav_user_name = "${user.username}"`)
   })
 
-  const replacements = [
-    ['elitechwiz', user.username],
-    ['hangoeliah@gmail.com', user.email || ''],
-    ['13792', String(user.id || '')],
-  ]
-  const walker = doc.createTreeWalker(doc.body, 4)
-  const textNodes = []
-  while (walker.nextNode()) textNodes.push(walker.currentNode)
-  textNodes.forEach((node) => {
-    replacements.forEach(([from, to]) => {
-      if (node.nodeValue.includes(from)) node.nodeValue = node.nodeValue.replaceAll(from, to)
-    })
-  })
-  doc.querySelectorAll('input[value], textarea').forEach((field) => {
-    replacements.forEach(([from, to]) => {
-      if (field.value === from) field.value = to
-      if (field.getAttribute('value') === from) field.setAttribute('value', to)
-    })
+  // Inline scripts set fav_user_name from the scrape; keep it in sync.
+  doc.querySelectorAll('script').forEach((el) => {
+    if (el.textContent.includes('fav_user_name')) {
+      el.textContent = el.textContent.replace(/fav_user_name\s*=\s*"[^"]*"/, `fav_user_name = "${user.username}"`)
+    }
   })
 }
 
-function replaceContactPhone(doc) {
-  if (doc.body) {
-    const currentYear = new Date().getFullYear()
-    doc.body.innerHTML = doc.body.innerHTML
-      .replaceAll('8801728744283', '255688164510')
-      .replaceAll('8801708924551', '255688164510')
-      .replaceAll('copyright 2023', `copyright ${currentYear}`)
+function replaceContactPhone(doc, config) {
+  if (!doc.body) return
+  const supportPhone = String((config && config.support_phone) || '').replace(/[^\d+]/g, '')
+  const supportEmail = (config && config.support_email) || ''
+  // The scrape carries the previous operator's Bangladesh numbers. Replace them
+  // with this deployment's contact details, or strip the link entirely.
+  doc.querySelectorAll('a[href^="tel:"]').forEach((link) => {
+    if (supportPhone) {
+      link.setAttribute('href', `tel:${supportPhone}`)
+      link.textContent = supportPhone.startsWith('+') ? supportPhone : `+${supportPhone}`
+    } else {
+      link.removeAttribute('href')
+    }
+  })
+  if (supportEmail) {
+    doc.querySelectorAll('a[href^="mailto:"]').forEach((link) => {
+      link.setAttribute('href', `mailto:${supportEmail}`)
+      link.textContent = supportEmail
+    })
   }
+  doc.body.innerHTML = doc.body.innerHTML
+    .replaceAll('8801728744283', supportPhone)
+    .replaceAll('8801708924551', supportPhone)
+    .replaceAll('copyright 2023', `copyright ${new Date().getFullYear()}`)
 }
 
 // ─── Replace USD prices with TZS in services table ────────
 async function replacePricesWithTZS(doc) {
   try {
     const token = localStorage.getItem('token')
-    if (!token) return
-    const resp = await apiFetch('/api/services', { headers: { Authorization: `Bearer ${token}` } })
+    const resp = await apiFetch('/api/services', token ? { headers: { Authorization: `Bearer ${token}` } } : undefined)
     if (!resp.ok) return
     const data = await resp.json()
     if (!data.services) return
@@ -250,9 +270,7 @@ async function replacePricesWithTZS(doc) {
 async function populateServicesPage(doc) {
   try {
     const token = localStorage.getItem('token')
-    if (!token) return
-
-    const resp = await apiFetch('/api/services', { headers: { Authorization: `Bearer ${token}` } })
+    const resp = await apiFetch('/api/services', token ? { headers: { Authorization: `Bearer ${token}` } } : undefined)
     if (!resp.ok) return
     const data = await resp.json()
     if (!data.categories) return
@@ -278,7 +296,7 @@ async function populateServicesPage(doc) {
       for (const s of list) {
         const price = Number.isFinite(Number(s.rate_tzs))
           ? `TSH ${escapeHtml(formatTzs(s.rate_tzs))}`
-          : `$${escapeHtml(s.rate)}`
+          : 'Unavailable'
         const badges = (s.refill ? '<span class="badge bg-success">Refill</span> ' : '') +
           (s.cancel ? '<span class="badge bg-info text-dark">Cancel</span>' : '')
         parts.push(
@@ -336,7 +354,7 @@ function formatTzs(value) {
 function servicePriceLabel(s) {
   return Number.isFinite(Number(s.rate_tzs))
     ? `TSH ${formatTzs(s.rate_tzs)} per 1000`
-    : `$${s.rate} per 1000`
+    : 'Price unavailable'
 }
 
 // ─── Dynamic Order Form: fetch services from API ──────────
@@ -1136,8 +1154,9 @@ function Page() {
         }
 
         const document = new DOMParser().parseFromString(markup, 'text/html')
-        setTitle(document.title || 'TechSMM')
-        replaceContactPhone(document)
+        const config = await loadPublicConfig()
+        setTitle(titleForPath(window.location.pathname, brandName(config)))
+        replaceContactPhone(document, config)
         
         let extractedClass = document.body?.getAttribute('class') || 'dashboard'
         const isLoggedIn = !!localStorage.getItem('token')
@@ -1681,29 +1700,9 @@ function Page() {
           .then((r) => r.json())
           .then((data) => {
             if (data.error) return alert(data.error)
-            if (data.reset_token) {
-              const token = window.prompt(
-                'A reset token has been issued (no mail transport is configured yet, so it is shown here):',
-                data.reset_token
-              )
-              if (!token) return
-              const password = window.prompt('Enter your new password:')
-              if (!password) return
-              const confirmation = window.prompt('Confirm your new password:')
-              if (password !== confirmation) return alert('Passwords do not match')
-              apiFetch('/api/auth/reset-password', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token: token.trim(), password, password_confirmation: confirmation }),
-              })
-                .then((r) => r.json())
-                .then((result) => alert(result.error || 'Password reset. You can now sign in.'))
-                .catch((err) => alert('Reset error: ' + err.message))
-              return
-            }
-            alert(data.message || 'If that account exists, a reset token has been issued.')
+            alert(data.message || 'If that account exists, a reset link has been sent to its email address.')
           })
-          .catch((err) => alert('Error: ' + err.message))
+          .catch((err) => alert('Reset error: ' + err.message))
         return
       }
 
@@ -1910,7 +1909,11 @@ function Page() {
           }),
         })
           .then((r) => r.json())
-          .then((data) => data.error ? alert(data.error) : alert('Password changed successfully'))
+          .then((data) => {
+            if (data.error) return alert(data.error)
+            if (data.token) localStorage.setItem('token', data.token)
+            alert('Password changed successfully')
+          })
           .catch((err) => alert('Password change error: ' + err.message))
         return
       }

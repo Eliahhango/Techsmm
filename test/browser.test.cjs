@@ -308,6 +308,23 @@ test('rebuilds the service table from the live catalogue', async () => {
   assert.deepEqual(visible, ['2'], 'search should filter the live rows');
 });
 
+test('shows the live catalogue to a visitor who is not signed in', async () => {
+  await cdp.navigate(BASE + '/');
+  await cdp.evaluate('localStorage.removeItem("token")');
+  await cdp.navigate(BASE + '/services');
+  await cdp.waitFor(() => cdp.evaluate('document.querySelectorAll("#service-table tbody tr").length > 0'), 20000);
+  const state = await cdp.evaluate(`({
+    rows: document.querySelectorAll('#service-table tbody tr').length,
+    tsh: [...document.querySelectorAll('#service-table tbody tr')].every((r) => /TSH/.test(r.innerText)),
+    usd: [...document.querySelectorAll('#service-table tbody tr')].some((r) => /\$\d/.test(r.innerText)),
+    title: document.title,
+  })`);
+  assert.ok(state.rows > 0, 'a visitor sees the catalogue without signing in');
+  assert.ok(state.tsh, 'visitor prices are TZS');
+  assert.ok(!state.usd, 'no scraped USD prices remain');
+  assert.doesNotMatch(state.title, /Bangladesh|Pakistan/i, 'the page title comes from the deployment brand');
+});
+
 test('renders the updates feed', async () => {
   await cdp.navigate(BASE + '/updates');
   await cdp.waitFor(() => cdp.evaluate('document.querySelector("#service-table tbody") !== null'), 10000);
