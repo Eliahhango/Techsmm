@@ -27,6 +27,8 @@ function spaFallback() {
   }
 }
 
+const apiTarget = process.env.API_PROXY_TARGET || 'http://localhost:4000'
+
 export default defineConfig({
   base: './',
   plugins: [react(), spaFallback()],
@@ -34,7 +36,14 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/api': 'http://localhost:4000',
+      '/api': apiTarget,
+    },
+  },
+  preview: {
+    port: 4173,
+    strictPort: true,
+    proxy: {
+      '/api': apiTarget,
     },
   },
 })

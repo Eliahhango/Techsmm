@@ -41,6 +41,25 @@ async function apiFetch(input, options = {}) {
   return response
 }
 
+// Small JSON helper: returns { ok, status, data } and never throws on a non-2xx.
+async function apiJson(path, { method = 'GET', body, token } = {}) {
+  const authToken = token ?? localStorage.getItem('token')
+  const headers = { 'Content-Type': 'application/json' }
+  if (authToken) headers.Authorization = `Bearer ${authToken}`
+  try {
+    const response = await apiFetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
+    let data = null
+    try { data = await response.json() } catch { data = null }
+    return { ok: response.ok, status: response.status, data }
+  } catch (error) {
+    return { ok: false, status: 0, data: { error: error.message } }
+  }
+}
+
+function authHeaders(extra = {}) {
+  return { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token')}`, ...extra }
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>'"]/g, (character) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;',
@@ -224,6 +243,102 @@ async function replacePricesWithTZS(doc) {
   } catch { }
 }
 
+// ─── Services page: render the live provider catalogue ────
+// The mirrored services.html is a scrape taken when the site was downloaded: its
+// ids drift from the provider (services disappear, new ones never appear), so the
+// table is rebuilt from /api/services on every visit.
+async function populateServicesPage(doc) {
+  try {
+    const token = localStorage.getItem('token')
+    if (!token) return
+
+    const resp = await apiFetch('/api/services', { headers: { Authorization: `Bearer ${token}` } })
+    if (!resp.ok) return
+    const data = await resp.json()
+    if (!data.categories) return
+
+    const table = doc.querySelector('#service-table')
+    if (!table) return
+
+    const categories = data.categories
+    const catNames = Object.keys(categories).sort((a, b) => a.localeCompare(b))
+    const parts = []
+
+    for (const cat of catNames) {
+      const list = categories[cat]
+      if (!list || !list.length) continue
+      parts.push(
+        `<thead class="category_filterable" data-cat="${escapeHtml(cat)}">` +
+          `<tr class="catetitle"><td colspan="8">${getCategoryIcon(cat)} <strong>${escapeHtml(cat)}</strong></td></tr>` +
+          '<tr><th>ID</th><th>Service</th><th>Rate per 1000</th><th>Min order</th><th>Max order</th>' +
+          '<th class="nowrap">Average time</th><th>Description</th><th>Order</th></tr>' +
+        '</thead>'
+      )
+      parts.push('<tbody>')
+      for (const s of list) {
+        const price = Number.isFinite(Number(s.rate_tzs))
+          ? `TSH ${escapeHtml(formatTzs(s.rate_tzs))}`
+          : `$${escapeHtml(s.rate)}`
+        const badges = (s.refill ? '<span class="badge bg-success">Refill</span> ' : '') +
+          (s.cancel ? '<span class="badge bg-info text-dark">Cancel</span>' : '')
+        parts.push(
+          `<tr data-category="${escapeHtml(cat)}">` +
+            `<td data-filter-table-service-id="${escapeHtml(s.service)}"><span class="order_id">${escapeHtml(s.service)}</span></td>` +
+            `<td class="service-name" data-filter-table-service-name="true">${escapeHtml(s.name)}</td>` +
+            `<td>${price}</td>` +
+            `<td>${Number(s.min).toLocaleString()}</td>` +
+            `<td>${Number(s.max).toLocaleString()}</td>` +
+            `<td>${escapeHtml(s.avg_time || s.average_time || '-')}</td>` +
+            `<td>${badges}</td>` +
+            `<td><a class="btn btn-sm btn-primary" href="./?service=${encodeURIComponent(s.service)}">Order</a></td>` +
+          '</tr>'
+        )
+      }
+      parts.push('</tbody>')
+    }
+
+    table.innerHTML = parts.join('')
+
+    // The mirrored page's own filter script is part of the scrape and never runs,
+    // so wire the search box and category filter to the rebuilt rows.
+    const search = doc.querySelector('#search')
+    const catFilter = doc.querySelector('#cat_filter')
+
+    function applyFilters() {
+      const term = (search ? search.value : '').trim().toLowerCase()
+      const wantedCat = catFilter ? catFilter.value : ''
+      table.querySelectorAll('tbody tr').forEach((row) => {
+        const matchesTerm = !term || row.textContent.toLowerCase().includes(term)
+        const matchesCat = !wantedCat || row.dataset.category === wantedCat
+        row.style.display = matchesTerm && matchesCat ? '' : 'none'
+      })
+      table.querySelectorAll('thead.category_filterable').forEach((head) => {
+        const cat = head.dataset.cat
+        const body = head.nextElementSibling
+        const visible = body && Array.from(body.children).some((row) => row.style.display !== 'none')
+        head.style.display = visible && (!wantedCat || cat === wantedCat) ? '' : 'none'
+      })
+    }
+
+    if (search) search.addEventListener('input', applyFilters)
+    if (catFilter) catFilter.addEventListener('change', applyFilters)
+  } catch (error) {
+    console.warn('Services page render failed:', error.message)
+  }
+}
+
+function formatTzs(value) {
+  const amount = Number(value)
+  if (!Number.isFinite(amount)) return '-'
+  return amount.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })
+}
+
+function servicePriceLabel(s) {
+  return Number.isFinite(Number(s.rate_tzs))
+    ? `TSH ${formatTzs(s.rate_tzs)} per 1000`
+    : `$${s.rate} per 1000`
+}
+
 // ─── Dynamic Order Form: fetch services from API ──────────
 function getCategoryIcon(cat) {
   const c = cat.toLowerCase()
@@ -267,8 +382,22 @@ function createCustomSelect(selectEl, items, onChange, renderItem) {
 
   panel.appendChild(searchInput)
 
-  let selectedValue = items.length > 0 ? items[0].value : ''
-  let selectedLabel = items.length > 0 ? items[0].label : 'Select...'
+  // Mirror the choices into the native <select> as real <option>s. The scraped
+  // markup ships an empty select, so assigning selectEl.value would silently stay
+  // "" and the form would submit no service at all.
+  const previousValue = selectEl.value
+  selectEl.innerHTML = ''
+  for (const item of items) {
+    const option = selectEl.ownerDocument.createElement('option')
+    option.value = item.value
+    option.textContent = item.label
+    selectEl.appendChild(option)
+  }
+  const initialItem = items.find((item) => item.value === previousValue) || items[0]
+  if (initialItem) selectEl.value = initialItem.value
+
+  let selectedValue = initialItem ? initialItem.value : ''
+  let selectedLabel = initialItem ? initialItem.label : 'Select...'
 
   function renderItems(filter = '') {
     const existingItems = panel.querySelectorAll('.custom-select-option')
@@ -322,7 +451,7 @@ function createCustomSelect(selectEl, items, onChange, renderItem) {
   trigger.appendChild(selectEl.ownerDocument.createElement('span'))
   trigger.querySelector('span:last-child').className = 'trigger-label'
   trigger.querySelector('span:last-child').style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'
-  trigger.querySelector('span:last-child').innerHTML = items.length > 0 ? (renderItem ? renderItem(items[0]) : `<span>${items[0].label}</span>`) : '<span>Select...</span>'
+  trigger.querySelector('span:last-child').innerHTML = initialItem ? (renderItem ? renderItem(initialItem) : `<span>${initialItem.label}</span>`) : '<span>Select...</span>'
   trigger.appendChild(arrow)
 
   wrapper.appendChild(trigger)
@@ -357,7 +486,7 @@ async function setupDynamicOrderForm(doc) {
       const services = categories[category] || []
       const svcItems = services.map(s => ({
         value: String(s.service),
-        label: `[${s.service}] ${s.name} - $${s.rate} per 1000`,
+        label: `[${s.service}] ${s.name} - ${servicePriceLabel(s)}`,
         service: s
       }))
 
@@ -374,21 +503,45 @@ async function setupDynamicOrderForm(doc) {
       }, (item) => {
         const s = item.service
         const refill = s.refill ? ' <span style="color:#4ade80;font-weight:600;">REFILL</span>' : ' <span style="color:#f87171;">NO REFILL</span>'
-        return `<span style="background:#0c0d0e;color:#fff;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:700;">${escapeHtml(s.service)}</span> <span style="flex:1;min-width:0;white-space:normal;">${escapeHtml(s.name)}${refill} - $${escapeHtml(s.rate)} per 1000</span>`
+        return `<span style="background:#0c0d0e;color:#fff;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:700;">${escapeHtml(s.service)}</span> <span style="flex:1;min-width:0;white-space:normal;">${escapeHtml(s.name)}${refill} - ${escapeHtml(servicePriceLabel(s))}</span>`
       })
 
-      if (services.length > 0) updateServiceDetails(services[0], doc)
+      // The custom dropdown paints a label but does not touch the native select,
+      // so without this the form would submit an empty service. setSelected sets
+      // the value, the label and runs updateServiceDetails through onChange.
+      if (services.length > 0 && window._svcSelectCtrl) {
+        window._svcSelectCtrl.setSelected(String(services[0].service))
+      }
+    }
+
+    let currentService = null
+
+    // The charge the backend will debit: ceil(rate_tzs * quantity / 1000), floor 1 TZS.
+    // Same formula as priceOrder on the server, so the quoted total is the invoice.
+    function updateCharge(d) {
+      const qtyInput = d.querySelector('#orderform-quantity')
+      const chargeInput = d.querySelector('#charge')
+      if (!qtyInput || !chargeInput) return
+      const quantity = Number(qtyInput.value)
+      if (!currentService || !Number.isFinite(quantity) || quantity <= 0) {
+        chargeInput.value = ''
+        return
+      }
+      const total = Math.max(1, Math.ceil((Number(currentService.rate_tzs) * quantity) / 1000))
+      chargeInput.value = `TSH ${total.toLocaleString()}`
     }
 
     function updateServiceDetails(svc, d) {
+      currentService = svc
       const minMaxEl = d.querySelector('[data-id="serviceMinMax"]') || d.querySelector('.min_max')
       if (minMaxEl) minMaxEl.textContent = `Min: ${svc.min} - Max: ${svc.max.toLocaleString()}`
       const minMaxDisplay = d.querySelector('#min-max-display')
       if (minMaxDisplay) minMaxDisplay.textContent = `Min: ${svc.min} - Max: ${svc.max.toLocaleString()}`
       const priceEl = d.querySelector('[data-id="servicePrice"]') || d.querySelector('.service_price')
-      if (priceEl) priceEl.textContent = `$${svc.rate} per 1000`
+      if (priceEl) priceEl.textContent = servicePriceLabel(svc)
       const qtyInput = d.querySelector('#orderform-quantity')
       if (qtyInput) { qtyInput.min = svc.min; qtyInput.max = svc.max }
+      updateCharge(d)
     }
 
     // Create custom category dropdown
@@ -400,7 +553,30 @@ async function setupDynamicOrderForm(doc) {
       })
     }
 
-    if (catNames.length > 0) populateServices(catNames[0])
+    // Recalculate the charge as the customer edits the quantity.
+    const quantityField = doc.querySelector('#orderform-quantity')
+    if (quantityField && quantityField.dataset.chargeBound !== '1') {
+      quantityField.dataset.chargeBound = '1'
+      const recalc = () => updateCharge(doc)
+      quantityField.addEventListener('input', recalc)
+      quantityField.addEventListener('change', recalc)
+    }
+
+    if (catNames.length > 0) {
+      // /services links each row to /?service=<id>; land on that service.
+      const requested = new URLSearchParams(window.location.search).get('service')
+      const wanted = requested
+        ? data.services.find((s) => String(s.service) === String(requested))
+        : null
+      const initialCategory = wanted && wanted.category ? wanted.category : catNames[0]
+      // Keep the native category select in step with the label the customer sees.
+      if (catNames.includes(initialCategory) && window._catSelectCtrl) {
+        window._catSelectCtrl.setSelected(initialCategory)
+      } else {
+        populateServices(initialCategory)
+      }
+      if (wanted && window._svcSelectCtrl) window._svcSelectCtrl.setSelected(String(wanted.service))
+    }
 
     // Setup search box
     const searchInput = doc.querySelector('#template-input') || doc.querySelector('#new-order-search input')
@@ -431,7 +607,7 @@ async function setupDynamicOrderForm(doc) {
               const item = doc.createElement('div')
               item.className = 'search-result-item'
               item.style.cssText = 'padding:10px 14px;cursor:pointer;border-bottom:1px solid #333;display:flex;align-items:center;gap:10px;color:#fff;font-size:13px;'
-              item.innerHTML = `<span style="background:#f97316;color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;">${escapeHtml(s.service)}</span> <span>${escapeHtml(s.name)} - $${escapeHtml(s.rate)} per 1000</span>`
+              item.innerHTML = `<span style="background:#f97316;color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;">${escapeHtml(s.service)}</span> <span>${escapeHtml(s.name)} - ${escapeHtml(servicePriceLabel(s))}</span>`
               item.addEventListener('mouseenter', () => item.style.background = '#2a2a3e')
               item.addEventListener('mouseleave', () => item.style.background = 'transparent')
               item.addEventListener('click', () => {
@@ -463,6 +639,93 @@ async function setupDynamicOrderForm(doc) {
   } catch { }
 }
 
+// ─── Account page: existing API key and 2FA state ──────────
+async function populateAccountPage(doc) {
+  const { ok, data } = await apiJson('/api/account/api-key')
+  if (ok) {
+    const keyField = doc.querySelector('#api_key')
+    if (keyField) {
+      keyField.value = data?.api_key || '********************************'
+      keyField.title = data?.api_key ? 'Click to copy your API key' : 'No API key generated yet'
+    }
+  }
+
+  const { ok: meOk, data: me } = await apiJson('/api/me')
+  if (meOk && me?.user) {
+    const statusBlock = doc.querySelector('#twofa-status')
+    if (statusBlock) {
+      statusBlock.textContent = me.user.twofa_enabled
+        ? 'Two-factor authentication is enabled for this account.'
+        : 'Two-factor authentication is not enabled.'
+    }
+  }
+}
+
+// ─── API dashboard: show the caller's reseller key ──────────
+async function populateApiDashboard(doc) {
+  const { ok, data } = await apiJson('/api/account/api-key')
+  if (!ok) return
+  const key = data?.api_key || null
+  const banner = doc.querySelector('#api-key-banner') || (() => {
+    const container = doc.createElement('div')
+    container.id = 'api-key-banner'
+    container.className = 'alert alert-info'
+    container.style.margin = '16px 0'
+    doc.querySelector('#main_container')?.prepend(container)
+    return container
+  })()
+
+  banner.innerHTML = key
+    ? `<strong>Your API key:</strong> <code style="word-break:break-all">${escapeHtml(key)}</code>
+       <p style="margin:8px 0 0">Send it as <code>key</code> with <code>POST https://techsmm.com/api/v2</code>.
+       Actions: <code>services</code>, <code>add</code>, <code>status</code>, <code>balance</code>,
+       <code>cancel</code>, <code>refill</code>.</p>`
+    : `<strong>No API key yet.</strong> Generate one on the <a href="/account">Account page</a> to use the reseller API.`
+
+  const keyField = doc.querySelector('#api_key')
+  if (keyField && key) keyField.value = key
+}
+
+// ─── Updates feed: provider price and availability changes ─
+async function populateUpdates(doc, pathname) {
+  const kind = pathname.includes('/updates/') ? pathname.split('/updates/')[1] : ''
+  const query = kind && ['new', 'increased', 'decreased', 'enabled', 'disabled'].includes(kind) ? `?kind=${kind}` : ''
+  const { ok, data } = await apiJson(`/api/updates${query}`)
+  if (!ok || !data?.updates) return
+
+  const tbody = doc.querySelector('#service-table tbody')
+  if (!tbody) return
+  tbody.innerHTML = ''
+
+  if (data.updates.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center">No updates yet</td></tr>'
+    return
+  }
+
+  const badgeClass = {
+    new: 'rate_increase',
+    increased: 'rate_increase',
+    decreased: 'rate_decreased',
+    enabled: 'rate_increase',
+    disabled: 'rate_decreased',
+  }
+
+  data.updates.forEach((update) => {
+    const tr = doc.createElement('tr')
+    tr.innerHTML = `
+      <td><span class="order_id">${escapeHtml(update.service_id)}</span></td>
+      <td>${escapeHtml(update.message)}</td>
+      <td>${escapeHtml(String(update.created_at || '').slice(0, 10))}</td>
+      <td>
+        <div class="update_status">
+          <span class="update_status_badger ${badgeClass[update.kind] || ''}">${escapeHtml(update.message)}</span>
+        </div>
+      </td>
+    `
+    tbody.appendChild(tr)
+  })
+}
+
 // ─── Fetch deposits for logged-in user ─────────────────────
 async function populateDeposits(doc) {
   try {
@@ -472,6 +735,8 @@ async function populateDeposits(doc) {
     if (!resp.ok) return
     const data = await resp.json()
     if (!data.deposits) return
+
+    setupSnippeDepositForm(doc)
 
     const tbody = doc.querySelector('#addfundTable tbody')
     if (!tbody) return
@@ -483,15 +748,114 @@ async function populateDeposits(doc) {
     data.deposits.forEach((dep) => {
       const tr = doc.createElement('tr')
       const dateStr = new Date(dep.created_at).toLocaleString()
+      const method = dep.method_label || dep.method
       tr.innerHTML = `
-        <td><span class="tab_id">${dep.id}</span></td>
-        <td><span class="tab_date">${dateStr}</span></td>
-        <td><span class="tab_focus">${dep.method} (${dep.status})</span></td>
-        <td><div class="tab_amount">${Number(dep.amount_tzs).toLocaleString()} TSH</div></td>
+        <td><span class="tab_id">${escapeHtml(dep.id)}</span></td>
+        <td><span class="tab_date">${escapeHtml(dateStr)}</span></td>
+        <td><span class="tab_focus">${escapeHtml(method)} (${escapeHtml(dep.status)})</span></td>
+        <td><div class="tab_amount">${escapeHtml(Number(dep.amount_tzs).toLocaleString())} TSH</div></td>
       `
       tbody.appendChild(tr)
     })
   } catch { }
+}
+
+// ─── Snippe deposit form ───────────────────────────────────
+function depositStatusNode(doc) {
+  let node = doc.querySelector('#deposit-status')
+  if (!node) {
+    node = doc.createElement('div')
+    node.id = 'deposit-status'
+    node.className = 'alert mt-3'
+    node.style.display = 'none'
+    const form = doc.querySelector('#method')?.closest('form')
+    if (form) form.appendChild(node)
+  }
+  return node
+}
+
+function showDepositStatus(doc, message, kind) {
+  const node = depositStatusNode(doc)
+  if (!node) return
+  node.className = `alert alert-${kind || 'info'} mt-3`
+  node.textContent = message
+  node.style.display = 'block'
+}
+
+async function pollDepositStatus(doc, depositId, token) {
+  const deadline = Date.now() + 150000
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 4000))
+    try {
+      const resp = await apiFetch(`/api/deposits/${depositId}/status`, { headers: { Authorization: `Bearer ${token}` } })
+      if (!resp.ok) continue
+      const data = await resp.json()
+      const status = data.deposit && data.deposit.status
+      if (status === 'Approved') {
+        showDepositStatus(doc, `Deposit #${depositId} confirmed. Your balance has been credited.`, 'success')
+        setTimeout(() => window.location.reload(), 1500)
+        return
+      }
+      if (status === 'Failed' || status === 'Underpaid') {
+        showDepositStatus(doc, `Deposit #${depositId} is ${status.toLowerCase()}. No balance was credited.`, 'danger')
+        return
+      }
+    } catch { /* keep polling */ }
+  }
+  showDepositStatus(doc, `Payment for deposit #${depositId} is still pending. It will be credited automatically once Snippe confirms it.`, 'warning')
+}
+
+async function setupSnippeDepositForm(doc) {
+  const methodSelect = doc.querySelector('#method')
+  if (!methodSelect || methodSelect.dataset.snippe === '1') return
+  methodSelect.dataset.snippe = '1'
+  let info = { enabled: true, methods: [], min_tzs: 500 }
+  try {
+    const resp = await apiFetch('/api/payment-methods')
+    if (resp.ok) info = await resp.json()
+  } catch { }
+
+  const methods = Array.isArray(info.methods) && info.methods.length
+    ? info.methods
+    : [{ id: 'snippe', label: 'Mobile money — M-Pesa, Airtel, Mixx by Yas, Halotel' }]
+  methodSelect.innerHTML = ''
+  methods.forEach((m) => {
+    const option = doc.createElement('option')
+    option.value = m.id
+    option.textContent = m.label
+    methodSelect.appendChild(option)
+  })
+
+  if (!doc.querySelector('#deposit-phone')) {
+    const group = doc.createElement('div')
+    group.className = 'form-group'
+    group.innerHTML = '<label for="deposit-phone" class="control-label">Phone number</label>'
+    const input = doc.createElement('input')
+    input.type = 'tel'
+    input.className = 'form-control'
+    input.id = 'deposit-phone'
+    input.name = 'AddFoundsForm[phone]'
+    input.placeholder = '0712 345 678'
+    input.autocomplete = 'tel'
+    input.inputMode = 'tel'
+    input.required = true
+    group.appendChild(input)
+    const methodGroup = methodSelect.closest('.form-group')
+    if (methodGroup && methodGroup.parentNode) methodGroup.parentNode.insertBefore(group, methodGroup.nextSibling)
+    else methodSelect.parentNode.insertBefore(group, methodSelect.nextSibling)
+  }
+
+  const amountInput = doc.querySelector('[name="AddFoundsForm[amount]"]')
+  if (amountInput) {
+    amountInput.min = String(info.min_tzs || 500)
+    amountInput.placeholder = `Minimum ${Number(info.min_tzs || 500).toLocaleString()} TSH`
+  }
+
+  if (info.enabled === false) {
+    showDepositStatus(doc, 'Mobile money is not configured on this server yet. Add SNIPPE_API_KEY to enable deposits.', 'warning')
+    const submit = doc.querySelector('#method')?.closest('form')?.querySelector('[type="submit"]')
+    if (submit) submit.disabled = true
+  }
 }
 
 // ─── Fetch orders and populate table ────────────────────────
@@ -542,6 +906,11 @@ async function populateOrders(doc, pathname) {
       else if (order.status === 'Processing') badgeClass = 'badge bg-primary'
 
       const dateStr = new Date(order.created_at).toLocaleString()
+      const settled = ['Completed', 'Canceled', 'Partial'].includes(order.status)
+      const actions = settled ? '-' : `
+        <button type="button" class="btn btn-sm btn-outline-danger order-cancel" data-order-cancel="${escapeHtml(order.id)}">Cancel</button>
+        <button type="button" class="btn btn-sm btn-outline-primary order-refill" data-order-refill="${escapeHtml(order.id)}">Refill</button>
+      `
       tr.innerHTML = `
         <td><span class="order_id">${escapeHtml(order.id)}</span></td>
         <td><span class="tab_date">${escapeHtml(dateStr)}</span></td>
@@ -552,7 +921,7 @@ async function populateOrders(doc, pathname) {
         <td><span>Service #${escapeHtml(order.service_id)}</span></td>
         <td><span>${escapeHtml(order.remains || '0')}</span></td>
         <td><span class="${badgeClass}">${escapeHtml(order.status)}</span></td>
-        <td>-</td>
+        <td>${actions}</td>
       `
       tbody.appendChild(tr)
     })
@@ -616,21 +985,58 @@ async function populateAdminPage(doc) {
   const userBody = doc.querySelector('#admin-users tbody')
   if (userBody) {
     userBody.innerHTML = users.users?.length
-      ? users.users.map((user) => `<tr><td>${escapeHtml(user.id)}</td><td>${escapeHtml(user.username)}</td><td>${escapeHtml(user.email)}</td><td>TSH ${Number(user.balance_tzs || 0).toLocaleString()}</td><td>${escapeHtml(user.role)}</td></tr>`).join('')
-      : '<tr><td colspan="5">No users found</td></tr>'
+      ? users.users.map((user) => `<tr>
+          <td>${escapeHtml(user.id)}</td>
+          <td>${escapeHtml(user.username)}</td>
+          <td>${escapeHtml(user.email)}</td>
+          <td>TSH ${escapeHtml(Number(user.balance_tzs || 0).toLocaleString())}</td>
+          <td>
+            <select class="form-control admin-user-role" data-admin-user-role="${escapeHtml(user.id)}">
+              ${['user', 'reseller', 'admin'].map((role) => `<option value="${role}" ${user.role === role ? 'selected' : ''}>${role}</option>`).join('')}
+            </select>
+          </td>
+          <td>
+            <select class="form-control admin-user-status" data-admin-user-status="${escapeHtml(user.id)}">
+              ${['active', 'suspended'].map((status) => `<option value="${status}" ${user.status === status ? 'selected' : ''}>${status}</option>`).join('')}
+            </select>
+          </td>
+          <td>
+            <input type="number" class="form-control admin-balance-delta" data-admin-balance="${escapeHtml(user.id)}" placeholder="± TZS" style="width:110px;display:inline-block" />
+            <button type="button" class="btn btn-sm btn-primary admin-balance-apply" data-admin-balance-apply="${escapeHtml(user.id)}">Apply</button>
+          </td>
+        </tr>`).join('')
+      : '<tr><td colspan="7">No users found</td></tr>'
   }
 
   const orderBody = doc.querySelector('#admin-orders tbody')
   if (orderBody) {
     orderBody.innerHTML = orders.orders?.length
-      ? orders.orders.map((order) => `<tr><td>${escapeHtml(order.id)}</td><td>${escapeHtml(order.username)}</td><td>${escapeHtml(order.service_id)}</td><td>${escapeHtml(order.status)}</td><td>TSH ${Number(order.charge_tzs || 0).toLocaleString()}</td></tr>`).join('')
-      : '<tr><td colspan="5">No orders found</td></tr>'
+      ? orders.orders.map((order) => `<tr>
+          <td>${escapeHtml(order.id)}</td>
+          <td>${escapeHtml(order.username)}</td>
+          <td>${escapeHtml(order.service_id)}</td>
+          <td>${escapeHtml(order.status)}</td>
+          <td>TSH ${escapeHtml(Number(order.charge_tzs || 0).toLocaleString())}</td>
+          <td>${['Completed', 'Canceled', 'Partial'].includes(order.status)
+            ? '-'
+            : `<button type="button" class="btn btn-sm btn-outline-danger admin-order-cancel" data-admin-order-cancel="${escapeHtml(order.id)}">Cancel</button>`}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="6">No orders found</td></tr>'
   }
 
   const depositBody = doc.querySelector('#admin-deposits tbody')
   if (depositBody) {
     depositBody.innerHTML = deposits.deposits?.length
-      ? deposits.deposits.map((deposit) => `<tr><td>${escapeHtml(deposit.id)}</td><td>${escapeHtml(deposit.username)}</td><td>TSH ${Number(deposit.amount_tzs || 0).toLocaleString()}</td><td>${escapeHtml(deposit.status)}</td><td>${deposit.status === 'Pending' ? `<button type="button" class="btn btn-primary btn-sm" data-admin-approve="${escapeHtml(deposit.id)}">Approve</button>` : '-'}</td></tr>`).join('')
+      ? deposits.deposits.map((deposit) => `<tr>
+          <td>${escapeHtml(deposit.id)}</td>
+          <td>${escapeHtml(deposit.username)}</td>
+          <td>TSH ${escapeHtml(Number(deposit.amount_tzs || 0).toLocaleString())}</td>
+          <td>${escapeHtml(deposit.status)}</td>
+          <td>${deposit.status === 'Pending'
+            ? `<button type="button" class="btn btn-primary btn-sm" data-admin-approve="${escapeHtml(deposit.id)}">Approve</button>
+               <button type="button" class="btn btn-outline-danger btn-sm" data-admin-deposit-reject="${escapeHtml(deposit.id)}">Reject</button>`
+            : '-'}</td>
+        </tr>`).join('')
       : '<tr><td colspan="5">No deposits found</td></tr>'
   }
 
@@ -715,6 +1121,20 @@ function Page() {
         if (cancelled) return
         const closingHtml = markup.search(/<\/html>/i)
         if (closingHtml !== -1) markup = markup.slice(0, closingHtml + 7)
+        // services.html carries ~14 MB of scraped catalogue rows. The live table is
+        // rebuilt from /api/services, so strip the dead rows before parsing instead of
+        // paying to parse, style and lay out thousands of stale <tr>s first.
+        if (window.location.pathname.startsWith('/services')) {
+          const open = markup.search(/<table[^>]*id=["']service-table["'][^>]*>/i)
+          if (open !== -1) {
+            const start = markup.indexOf('>', open) + 1
+            const closeRe = /<\/table>/gi
+            closeRe.lastIndex = start
+            const close = closeRe.exec(markup)
+            if (close) markup = markup.slice(0, start) + markup.slice(close.index)
+          }
+        }
+
         const document = new DOMParser().parseFromString(markup, 'text/html')
         setTitle(document.title || 'TechSMM')
         replaceContactPhone(document)
@@ -901,6 +1321,10 @@ function Page() {
     if (pathname.includes('/dashboard')) hydrate(populateDashboardStats(document))
     if (isAdminPath(pathname)) hydrate(populateAdminPage(document))
     if (pathname.startsWith('/tickets')) hydrate(populateTickets(document))
+    if (pathname.startsWith('/updates')) hydrate(populateUpdates(document, pathname))
+    if (pathname.startsWith('/api-dashboard') || pathname === '/api') hydrate(populateApiDashboard(document))
+    if (pathname.startsWith('/account')) hydrate(populateAccountPage(document))
+    if (pathname.startsWith('/services')) hydrate(populateServicesPage(document))
 
     // Global toggle helpers
     window.toggleSidebar = function () {
@@ -965,6 +1389,87 @@ function Page() {
           .then((response) => response.json())
           .then((data) => data.error ? alert(data.error) : populateAdminPage(document))
           .catch((error) => alert('Approval error: ' + error.message))
+        return
+      }
+
+      const rejectButton = e.target.closest('[data-admin-deposit-reject]')
+      if (rejectButton) {
+        e.preventDefault()
+        e.stopPropagation()
+        rejectButton.disabled = true
+        apiFetch(`/api/admin/deposit/${rejectButton.dataset.adminDepositReject}/reject`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
+        })
+          .then((response) => response.json())
+          .then((data) => data.error ? alert(data.error) : populateAdminPage(document))
+          .catch((error) => alert('Rejection error: ' + error.message))
+        return
+      }
+
+      const adminOrderCancel = e.target.closest('[data-admin-order-cancel]')
+      if (adminOrderCancel) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!window.confirm('Cancel this order and refund the customer?')) return
+        adminOrderCancel.disabled = true
+        apiFetch(`/api/admin/orders/${adminOrderCancel.dataset.adminOrderCancel}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + localStorage.getItem('token') },
+        })
+          .then((response) => response.json())
+          .then((data) => data.error ? alert(data.error) : populateAdminPage(document))
+          .catch((error) => alert('Cancel error: ' + error.message))
+        return
+      }
+
+      const balanceApply = e.target.closest('[data-admin-balance-apply]')
+      if (balanceApply) {
+        e.preventDefault()
+        e.stopPropagation()
+        const userId = balanceApply.dataset.adminBalanceApply
+        const input = document.querySelector(`[data-admin-balance="${userId}"]`)
+        const delta = Number(input?.value)
+        if (!Number.isFinite(delta) || delta === 0) { alert('Enter a non-zero adjustment'); return }
+        apiFetch(`/api/admin/users/${userId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+          body: JSON.stringify({ balance_delta: delta }),
+        })
+          .then((response) => response.json())
+          .then((data) => data.error ? alert(data.error) : populateAdminPage(document))
+          .catch((error) => alert('Balance error: ' + error.message))
+        return
+      }
+
+      const orderCancel = e.target.closest('[data-order-cancel]')
+      if (orderCancel) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!window.confirm('Cancel this order? The amount will be refunded to your balance.')) return
+        orderCancel.disabled = true
+        apiFetch(`/api/order/${orderCancel.dataset.orderCancel}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+        })
+          .then((response) => response.json())
+          .then((data) => data.error ? alert(data.error) : populateOrders(document, window.location.pathname))
+          .catch((error) => alert('Cancel error: ' + error.message))
+        return
+      }
+
+      const orderRefill = e.target.closest('[data-order-refill]')
+      if (orderRefill) {
+        e.preventDefault()
+        e.stopPropagation()
+        orderRefill.disabled = true
+        apiFetch(`/api/order/${orderRefill.dataset.orderRefill}/refill`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+        })
+          .then((response) => response.json())
+          .then((data) => data.error ? alert(data.error) : alert('Refill requested.'))
+          .catch((error) => alert('Refill error: ' + error.message))
         return
       }
       const ticketStatus = e.target.closest('[data-admin-ticket-status]')
@@ -1044,8 +1549,26 @@ function Page() {
       })
     })
 
-    page.querySelectorAll('[data-bs-toggle="collapse"]').forEach(function (btn) {
-      btn.addEventListener('click', function (e) {
+    // Admin: role and status selects
+    function handleAdminUserChange(e) {
+      const roleSelect = e.target.closest('[data-admin-user-role]')
+      const statusSelect = e.target.closest('[data-admin-user-status]')
+      const select = roleSelect || statusSelect
+      if (!select) return
+      const userId = roleSelect ? roleSelect.dataset.adminUserRole : statusSelect.dataset.adminUserStatus
+      const body = roleSelect ? { role: select.value } : { status: select.value }
+      apiFetch(`/api/admin/users/${userId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+        body: JSON.stringify(body),
+      })
+        .then((response) => response.json())
+        .then((data) => { if (data.error) alert(data.error) })
+        .catch((error) => alert('Update error: ' + error.message))
+    }
+    page.addEventListener('change', handleAdminUserChange, true)
+
+    page.querySelectorAll('[data-bs-toggle="collapse"]').forEach(function (btn) {      btn.addEventListener('click', function (e) {
         e.preventDefault()
         const target = btn.getAttribute('data-bs-target')
         if (!target) return
@@ -1115,14 +1638,70 @@ function Page() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password }),
         })
-          .then((r) => r.json())
-          .then((data) => {
-            if (data.token) {
+          .then((r) => r.json().then((data) => ({ ok: r.ok, data })))
+          .then(({ ok, data }) => {
+            if (data.requires_2fa) {
+              const code = window.prompt('Enter the 6-digit code from your authenticator app:')
+              if (!code) return
+              return apiFetch('/api/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email, password, totp_code: code.trim() }),
+              })
+                .then((r) => r.json().then((payload) => ({ ok: r.ok, payload })))
+                .then(({ ok: secondOk, payload }) => {
+                  if (secondOk && payload.token) {
+                    localStorage.setItem('token', payload.token)
+                    window.location.assign('/')
+                  } else {
+                    alert(payload.error || 'Login failed')
+                  }
+                })
+            }
+            if (ok && data.token) {
               localStorage.setItem('token', data.token)
               window.location.assign('/')
-            } else {
+            } else if (!data.requires_2fa) {
               alert(data.error || 'Login failed')
             }
+          })
+          .catch((err) => alert('Error: ' + err.message))
+        return
+      }
+
+      // Password reset request
+      if (fields['ResetPasswordForm[email]'] !== undefined || action.includes('resetpassword')) {
+        const email = fields['ResetPasswordForm[email]'] || fields['email'] || ''
+        if (!email) { alert('Enter your email address'); return }
+        apiFetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        })
+          .then((r) => r.json())
+          .then((data) => {
+            if (data.error) return alert(data.error)
+            if (data.reset_token) {
+              const token = window.prompt(
+                'A reset token has been issued (no mail transport is configured yet, so it is shown here):',
+                data.reset_token
+              )
+              if (!token) return
+              const password = window.prompt('Enter your new password:')
+              if (!password) return
+              const confirmation = window.prompt('Confirm your new password:')
+              if (password !== confirmation) return alert('Passwords do not match')
+              apiFetch('/api/auth/reset-password', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: token.trim(), password, password_confirmation: confirmation }),
+              })
+                .then((r) => r.json())
+                .then((result) => alert(result.error || 'Password reset. You can now sign in.'))
+                .catch((err) => alert('Reset error: ' + err.message))
+              return
+            }
+            alert(data.message || 'If that account exists, a reset token has been issued.')
           })
           .catch((err) => alert('Error: ' + err.message))
         return
@@ -1131,29 +1710,143 @@ function Page() {
       // Add Funds form
       if (fields['AddFoundsForm[amount]'] !== undefined || pathname.includes('addfunds')) {
         const amount = Number(fields['AddFoundsForm[amount]'])
+        const methodSelect = document.querySelector('#method')
+        const method = fields['AddFoundsForm[type]'] || methodSelect?.value || 'snippe'
+        const phone = fields['AddFoundsForm[phone]'] || document.querySelector('#deposit-phone')?.value || ''
         const token = localStorage.getItem('token')
         if (!token) {
           alert('Not authenticated')
           return
         }
+        if (!phone.trim()) {
+          alert('Enter the mobile money number that will pay for this deposit.')
+          return
+        }
+        showDepositStatus(document, 'Sending payment request…', 'info')
         apiFetch('/api/deposit', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + token
           },
-          body: JSON.stringify({ amount })
+          body: JSON.stringify({ amount, method, phone })
+        })
+          .then(async (r) => {
+            const data = await r.json().catch(() => ({}))
+            if (!r.ok || data.error) {
+              showDepositStatus(document, data.error || 'Deposit failed.', 'danger')
+              return
+            }
+            if (data.payment_url) {
+              showDepositStatus(document, 'Redirecting to the secure payment page…', 'info')
+              window.location.href = data.payment_url
+              return
+            }
+            showDepositStatus(
+              document,
+              `Deposit #${data.deposit_id} created. Approve the USSD prompt on ${data.phone} to pay TSH ${Number(data.amount_tzs).toLocaleString()}.`,
+              'info'
+            )
+            pollDepositStatus(document, data.deposit_id, token)
+          })
+          .catch((err) => showDepositStatus(document, 'Deposit error: ' + err.message, 'danger'))
+        return
+      }
+
+      // Mass order form
+      if (fields['MassOrderForm[orders]'] !== undefined) {
+        const orders = fields['MassOrderForm[orders]'] || ''
+        const token = localStorage.getItem('token')
+        if (!token) { alert('Not authenticated'); return }
+        apiFetch('/api/mass-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+          body: JSON.stringify({ orders }),
         })
           .then((r) => r.json())
           .then((data) => {
-            if (data.error) {
-              alert(data.error)
-            } else {
-              alert(`Deposit request #${data.deposit_id} submitted. It will be credited after payment confirmation.`)
-              window.location.reload()
-            }
+            if (data.error) return alert(data.error)
+            const failed = (data.results || []).filter((r) => !r.ok)
+            alert(`Placed ${data.placed} order(s).${failed.length ? `\n\nFailed:\n${failed.map((f) => `#${f.service_id}: ${f.error}`).join('\n')}` : ''}`)
+            window.location.reload()
           })
-          .catch((err) => alert('Deposit error: ' + err.message))
+          .catch((err) => alert('Mass order error: ' + err.message))
+        return
+      }
+
+      // Two-factor: generate a secret
+      if (action.includes('2fa/generate') || form.getAttribute('id') === '2fa-generate-form') {
+        const token = localStorage.getItem('token')
+        apiFetch('/api/account/2fa/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        })
+          .then((r) => r.json())
+          .then((data) => {
+            if (data.error) return alert(data.error)
+            const secret = window.prompt('Add this secret to your authenticator app, then enter the 6-digit code:', data.secret)
+            if (!secret) return
+            const code = window.prompt('Enter the 6-digit code from your authenticator app:')
+            if (!code) return
+            apiFetch('/api/account/2fa/approve', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+              body: JSON.stringify({ code: code.trim() }),
+            })
+              .then((r) => r.json())
+              .then((result) => alert(result.error || 'Two-factor authentication enabled.'))
+              .catch((err) => alert('2FA error: ' + err.message))
+          })
+          .catch((err) => alert('2FA error: ' + err.message))
+        return
+      }
+
+      // Two-factor: approve with a code
+      if (action.includes('2fa/approve') || form.getAttribute('id') === '2fa-approve-form') {
+        const code = fields['code'] || document.querySelector('#code')?.value || ''
+        const token = localStorage.getItem('token')
+        apiFetch('/api/account/2fa/approve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ code: String(code).trim() }),
+        })
+          .then((r) => r.json())
+          .then((result) => alert(result.error || 'Two-factor authentication enabled.'))
+          .catch((err) => alert('2FA error: ' + err.message))
+        return
+      }
+
+      // Child panel (reseller account) form
+      if (fields['CreateOrderForm[username]'] !== undefined) {
+        const username = fields['CreateOrderForm[username]'] || ''
+        const password = fields['CreateOrderForm[password]'] || ''
+        const passwordConfirmation = fields['CreateOrderForm[password_confirm]'] || fields['CreateOrderForm[password_confirmation]'] || ''
+        const domain = fields['CreateOrderForm[domain]'] || ''
+        const currency = fields['CreateOrderForm[currency]'] || 'TZS'
+        const emailField = document.querySelector('#createorderform-email')
+        const email = fields['CreateOrderForm[email]'] || emailField?.value || ''
+        const token = localStorage.getItem('token')
+        if (!token) { alert('Not authenticated'); return }
+        if (!email) { alert('Enter an email address for the panel account'); return }
+        apiFetch('/api/child-panels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+          body: JSON.stringify({
+            username,
+            email,
+            password,
+            password_confirmation: passwordConfirmation,
+            domain,
+            currency,
+          }),
+        })
+          .then((r) => r.json())
+          .then((data) => {
+            if (data.error) return alert(data.error)
+            alert(`Panel account "${data.username}" created (${data.email}).`)
+            form.reset()
+          })
+          .catch((err) => alert('Child panel error: ' + err.message))
         return
       }
 
@@ -1299,6 +1992,7 @@ function Page() {
       userHydrationActive = false
       page.removeEventListener('submit', handleFormSubmit, true)
       page.removeEventListener('click', handlePageClick, true)
+      page.removeEventListener('change', handleAdminUserChange, true)
     }
   }, [ready, html])
 

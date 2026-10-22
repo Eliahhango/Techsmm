@@ -8,7 +8,13 @@
     "dev:frontend": "vite",
     "dev:backend": "npm --prefix backend/backend start",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "npm run test:api && npm run test:browser",
+    "test:api": "npm --prefix backend/backend test",
+    "test:browser": "npm run build && node --test test/browser.test.cjs",
+    "serve": "STATIC_DIR=dist npm --prefix backend/backend start",
+    "demo": "node scripts/local-demo.cjs",
+    "demo:fresh": "node scripts/local-demo.cjs --fresh"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",

@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+/**
+ * Local end-to-end demo.
+ *
+ * Runs the whole panel on one origin against the mock provider, so every money
+ * path works without touching the live (empty) provider account:
+ *
+ *   mock provider  :4335  — deterministic services, orders, cancels, refills
+ *   panel + SPA    :4000  — the real backend serving the real Vite build
+ *
+ * Usage:  npm run demo               mock provider, seeded accounts
+ *         npm run demo -- --live      the real provider, credentials from backend/backend/.env
+ *         npm run demo -- --fresh     (wipe the demo database first)
+ *         npm run demo -- --port 8080
+ *
+ * Everything it writes lives in .local-demo/ (gitignored).
+ */
+const { spawn } = require('node:child_process')
+const path = require('node:path')
+const fs = require('node:fs')
+const http = require('node:http')
+
+const REPO = path.resolve(__dirname, '..')
+const args = process.argv.slice(2)
+const argValue = (flag, fallback) => {
+  const i = args.indexOf(flag)
+  return i !== -1 && args[i + 1] ? args[i + 1] : fallback
+}
+const PORT = Number(argValue('--port', process.env.DEMO_PORT || 4000))
+const MOCK_PORT = Number(argValue('--mock-port', process.env.DEMO_MOCK_PORT || 4335))
+const DEMO_DIR = path.join(REPO, '.local-demo')
+const DB_PATH = path.join(DEMO_DIR, 'panel.db')
+const DIST = path.join(REPO, 'dist')
+const SHOULD_BUILD = !args.includes('--no-build')
+const LIVE = args.includes('--live')
+
+const ADMIN = { username: 'admin', email: 'admin@demo.local', password: 'Admin123!' }
+const CUSTOMER = { username: 'demo', email: 'demo@demo.local', password: 'Demo123!' }
+
+const c = {
+  dim: (s) => `\x1b[2m${s}\x1b[0m`,
+  bold: (s) => `\x1b[1m${s}\x1b[0m`,
+  green: (s) => `\x1b[32m${s}\x1b[0m`,
+  cyan: (s) => `\x1b[36m${s}\x1b[0m`,
+  yellow: (s) => `\x1b[33m${s}\x1b[0m`,
+}
+
+const log = (...parts) => console.log(...parts)
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function run(command, commandArgs, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, commandArgs, { cwd: REPO, stdio: 'inherit', ...options })
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${command} exited ${code}`))))
+    child.on('error', reject)
+  })
+}
+
+function request(method, urlPath, body, headers = {}, port = PORT) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body))
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: urlPath,
+        method,
+        headers: {
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        let data = ''
+        res.on('data', (chunk) => { data += chunk })
+        res.on('end', () => {
+          let parsed = data
+          try { parsed = JSON.parse(data) } catch { /* not json */ }
+          resolve({ status: res.statusCode, data: parsed })
+        })
+      }
+    )
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+
+async function waitForServer(timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const res = await request('GET', '/api/services')
+      if (res.status === 200) return
+    } catch { /* not listening yet */ }
+    await sleep(250)
+  }
+  throw new Error('the backend did not become ready')
+}
+
+async function seed() {
+  const Database = require(path.join(REPO, 'backend', 'backend', 'node_modules', 'better-sqlite3'))
+
+  // Accounts go through the real registration endpoint.
+  for (const account of [ADMIN, CUSTOMER]) {
+    const res = await request('POST', '/api/register', {
+      username: account.username,
+      email: account.email,
+      password: account.password,
+      password_confirmation: account.password,
+    })
+    if (res.status !== 200 && res.status !== 201) {
+      throw new Error(`could not register ${account.email}: ${JSON.stringify(res.data)}`)
+    }
+  }
+
+  const db = new Database(DB_PATH)
+  const promote = db.prepare("UPDATE users SET role = 'admin' WHERE email = ?").run(ADMIN.email)
+  const fund = db.prepare('UPDATE users SET balance_tzs = ? WHERE email = ?').run(75000, CUSTOMER.email)
+  const customer = db.prepare('SELECT id FROM users WHERE email = ?').get(CUSTOMER.email)
+  const admin = db.prepare('SELECT id FROM users WHERE email = ?').get(ADMIN.email)
+
+  // A pending deposit for each account, so the admin has something to approve.
+  db.prepare("INSERT INTO deposits (user_id, amount_tzs, status, method, method_label) VALUES (?, ?, 'Pending', '182674', 'M-Pesa')").run(customer.id, 20000)
+  db.prepare("INSERT INTO deposits (user_id, amount_tzs, status, method, method_label) VALUES (?, ?, 'Pending', '170010', 'Tigo Pesa')").run(admin.id, 5000)
+
+  // A couple of feed entries; the real ones are generated by the 6h diff job.
+  db.prepare("INSERT INTO service_updates (service_id, kind, message, old_rate, new_rate) VALUES (?, 'new', ?, NULL, ?)").run(3, 'Mock Reels (new service)', '0.25')
+  db.prepare("INSERT INTO service_updates (service_id, kind, message, old_rate, new_rate) VALUES (?, 'increased', ?, ?, ?)").run(1, 'Mock Followers rate increased', '0.10', '0.12')
+
+  db.close()
+
+  if (promote.changes !== 1 || fund.changes !== 1) {
+    throw new Error('seeding could not find the freshly registered accounts')
+  }
+
+  // One finished order, so the Refill action is reachable straight away.
+  const login = await request('POST', '/api/login', { email: CUSTOMER.email, password: CUSTOMER.password })
+  const token = login.data.token
+  const order = await request('POST', '/api/order', {
+    service_id: 1,
+    link: 'https://instagram.com/example',
+    quantity: 500,
+  }, { Authorization: `Bearer ${token}` })
+
+  if (order.data && order.data.techsmm_order_id) {
+    await request('POST', `/__mock/complete/${order.data.techsmm_order_id}`, undefined, {}, MOCK_PORT)
+    await request('POST', '/api/orders/refresh', undefined, { Authorization: `Bearer ${token}` })
+  }
+
+  return { customerId: customer.id, adminId: admin.id, order }
+}
+
+async function describeAccounts() {
+  const Database = require(path.join(REPO, 'backend', 'backend', 'node_modules', 'better-sqlite3'))
+
+  // Live mode may point at an empty database; without an admin nobody can approve
+  // deposits or reach the admin console, so bootstrap one the first time.
+  let db = new Database(DB_PATH, { readonly: true })
+  const existing = db.prepare('SELECT COUNT(*) c FROM users').get().c
+  db.close()
+
+  if (existing === 0) {
+    const res = await request('POST', '/api/register', {
+      username: ADMIN.username,
+      email: ADMIN.email,
+      password: ADMIN.password,
+      password_confirmation: ADMIN.password,
+    })
+    if (res.status === 200 || res.status === 201) {
+      db = new Database(DB_PATH)
+      db.prepare("UPDATE users SET role = 'admin' WHERE email = ?").run(ADMIN.email)
+      db.close()
+    }
+  }
+
+  db = new Database(DB_PATH, { readonly: true })
+  const accounts = db.prepare('SELECT username, email, role, balance_tzs FROM users ORDER BY id').all()
+  db.close()
+
+  const services = await request('GET', '/api/services')
+  const list = services.data && services.data.services
+  return {
+    accounts,
+    services: Array.isArray(list) ? list.length : 0,
+    categories: services.data && services.data.categories ? Object.keys(services.data.categories).length : 0,
+  }
+}
+
+async function main() {
+  fs.mkdirSync(DEMO_DIR, { recursive: true })
+
+  if (args.includes('--fresh')) {
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { fs.unlinkSync(DB_PATH + suffix) } catch { /* not present */ }
+    }
+    log(c.dim('  demo database wiped'))
+  }
+
+  if (SHOULD_BUILD || !fs.existsSync(path.join(DIST, 'index.html'))) {
+    log(c.dim('  building the frontend...'))
+    await run(process.execPath, [path.join(REPO, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'])
+  }
+
+  // ── Mock provider (skipped in --live mode) ────────────────
+  let mockServer = null
+  if (!LIVE) {
+  const { app, state } = require(path.join(REPO, 'backend', 'backend', 'test', 'mock-provider')).createMockProvider({
+    balance: 1000,
+    services: [
+      { service: 1, name: 'Instagram Followers — Real', type: 'Default', rate: '0.12', min: 100, max: 1000000, refill: true, cancel: true, category: 'Instagram' },
+      { service: 2, name: 'Instagram Likes — Instant', type: 'Default', rate: '0.03', min: 50, max: 500000, refill: false, cancel: true, category: 'Instagram' },
+      { service: 3, name: 'TikTok Reels — No Cancel', type: 'Default', rate: '0.25', min: 100, max: 200000, refill: true, cancel: false, category: 'TikTok' },
+      { service: 4, name: 'YouTube Views — Slow', type: 'Default', rate: '0.75', min: 500, max: 100000, refill: false, cancel: false, category: 'YouTube' },
+    ],
+  })
+  mockServer = await new Promise((resolve) => {
+    const server = app.listen(MOCK_PORT, () => resolve(server))
+  })
+  }
+
+  // ── Backend + SPA ─────────────────────────────────────────
+  const serverFile = path.join(REPO, 'backend', 'backend', 'server.js')
+  const backendArgs = LIVE
+    // The .env holds JWT_SECRET and TECHSMM_API_KEY; env vars would shadow it,
+    // so live mode passes only the layout overrides and lets the file win.
+    ? ['--env-file-if-exists=.env', serverFile]
+    : [serverFile]
+  const backend = spawn(process.execPath, backendArgs, {
+    cwd: path.join(REPO, 'backend', 'backend'),
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      DB_PATH,
+      STATIC_DIR: DIST,
+      // Demo-only configuration. In --live mode nothing here may be injected:
+      // these env vars shadow backend/.env, so a live run would price the panel
+      // with the demo's fallback rate and markup and relax its rate limits.
+      ...(LIVE
+        ? {}
+        : {
+            JWT_SECRET: 'local-demo-secret-do-not-deploy',
+            TECHSMM_API_URL: `http://127.0.0.1:${MOCK_PORT}`,
+            TECHSMM_API_KEY: 'mock-key',
+            ADMIN_EMAIL: ADMIN.email,
+            FALLBACK_EXCHANGE_RATE: '2500',
+            MARKUP_MULTIPLIER: '3',
+            // The demo script logs in several times while seeding; keep the limiter out of the way.
+            RL_LOGIN_MAX: '100',
+            RL_REGISTER_MAX: '50',
+            RL_ORDER_MAX: '200',
+          }),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  const backendErrors = []
+  backend.stdout.on('data', (chunk) => {
+    for (const line of String(chunk).split('\n').filter(Boolean)) log(c.dim(`  [api] ${line}`))
+  })
+  backend.stderr.on('data', (chunk) => {
+    const text = String(chunk).trim()
+    if (text) { backendErrors.push(text); log(c.yellow(`  [api] ${text}`)) }
+  })
+
+  const shutdown = () => {
+    log(c.dim('\n  shutting down...'))
+    try { backend.kill('SIGTERM') } catch { /* already gone */ }
+    try { if (mockServer) mockServer.close() } catch { /* already closed */ }
+    setTimeout(() => process.exit(0), 300)
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+
+  await waitForServer()
+  const seeded = LIVE ? await describeAccounts() : await seed()
+
+  log('')
+  log(c.green('  ✓ TechSMM is running'))
+  log('')
+  log(`  ${c.bold('Panel')}            ${c.cyan(`http://localhost:${PORT}`)}`)
+  if (LIVE) {
+    log(`  ${c.bold('Provider')}         ${c.cyan('https://my.techsmm.com/api/v2')}  ${c.dim('(live)')}`)
+  } else {
+    log(`  ${c.bold('Mock provider')}    ${c.dim(`http://127.0.0.1:${MOCK_PORT}`)}`)
+  }
+  log('')
+  log(`  ${c.bold('Admin')}            ${ADMIN.email}      ${ADMIN.password}   ${c.dim('(admin console at /admin)')}`)
+  log(`  ${c.bold('Customer')}         ${CUSTOMER.email}       ${CUSTOMER.password}      ${c.dim('(balance 75,000 TZS)')}`)
+  log('')
+  if (LIVE) {
+    log(c.dim(`  Live catalogue: ${seeded.services} services, ${seeded.categories} categories from the provider.`))
+    if (seeded.accounts.length) {
+      log(c.dim('  Panel accounts:'))
+      for (const account of seeded.accounts) {
+        log(c.dim(`    ${account.username.padEnd(12)} ${account.email.padEnd(26)} ${account.role.padEnd(6)} ${account.balance_tzs} TZS`))
+      }
+    }
+    log(c.yellow('  Real provider: every order spends real balance from the shared account.'))
+  } else {
+    log(c.dim('  Demo data: 2 pending deposits, 2 feed entries, 1 completed order.'))
+    if (seeded.order && seeded.order.data && seeded.order.data.techsmm_order_id) {
+      log(c.dim(`  Completed order #${seeded.order.data.techsmm_order_id} — open /orders and try Refill.`))
+    }
+  }
+  log('')
+  if (!LIVE) {
+  log(`  ${c.bold('Move orders between states')} (curl, from another terminal):`)
+  log(c.dim(`    curl -X POST http://127.0.0.1:${MOCK_PORT}/__mock/complete/<provider_order_id>`))
+  log(c.dim(`    curl -X POST -H 'Content-Type: application/json' -d '{"rate":"0.20"}' http://127.0.0.1:${MOCK_PORT}/__mock/set-rate/1`))
+  log(c.dim(`    curl http://127.0.0.1:${MOCK_PORT}/__mock/orders`))
+  log('')
+  }
+  log(c.dim('  Ctrl-C to stop. Database: .local-demo/panel.db'))
+  log('')
+
+  backend.on('exit', (code) => {
+    if (code !== 0 && code !== null) {
+      log(c.yellow(`  backend exited with ${code}`))
+      if (mockServer) mockServer.close()
+      process.exit(code)
+    }
+  })
+}
+
+main().catch((error) => {
+  console.error(error.message)
+  process.exit(1)
+})

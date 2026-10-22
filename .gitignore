@@ -3,5 +3,22 @@ dist/
 .DS_Store
 *.log
 
+# SQLite databases and their WAL/SHM sidecars. These hold password hashes and
+# session data, and the -wal file can contain rows not yet checkpointed.
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Generated security reports embed captured credentials verbatim.
+reports/
+
 .vercel
 .env*
+
+# Local demo runtime data
+.local-demo/
+
+# Agent runtime state and captured evidence (may contain credentials)
+.nullbyte/
